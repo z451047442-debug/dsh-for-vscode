@@ -7,10 +7,8 @@
 # 发布用不到、也不该带出去的仓库辅助内容
 .github/**
 docs/**
-ci/**
 .agents/**
 Dockerfile.ci
-PROMO.md
 
 # --- VS Code dev config（含 launch.json，可能含机器相关路径）/ dev config ---
 .vscode/**
@@ -28,9 +26,6 @@ dsh-instances.json
 # 内部编排/QA 笔记只留在仓库里，绝不进入发布包
 KNOWN_ISSUES.md
 DEVELOPMENT.md
-planning/**
-**/planning/**
-docs/**
 **/*_IMPL_NOTES.md
 **/*_QA_FINDINGS.md
 **/*_CLEANUP_NOTES.md

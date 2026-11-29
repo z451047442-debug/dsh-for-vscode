@@ -19,6 +19,22 @@ const {
   findWorkspaceByPath,
 } = require("../ch2/workspaceClient");
 
+/**
+ * Fill `{name}` placeholders without a localization provider (tests and
+ * hosts that construct the binding directly).
+ *
+ * @param {string} template - English template.
+ * @param {object} [params] - Placeholder values.
+ * @returns {string} Filled template.
+ */
+function fillTemplate(template, params = {}) {
+  return String(template).replace(/\{(\w+)\}/g, (match, key) =>
+    params && params[key] !== undefined && params[key] !== null
+      ? String(params[key])
+      : match
+  );
+}
+
 /** @type {Readonly<Record<string,string>>} */
 const BINDING_STATES = Object.freeze({
   UNBOUND: "unbound",
@@ -60,6 +76,8 @@ function initialBinding() {
  * @param {(cwd: string) => Promise<boolean>|boolean} [options.requestConsent] -
  *   Called when a non-owned server has no workspace for `cwd`. Defaults to a
  *   modal VS Code warning.
+ * @param {(template: string, params?: object) => string} [options.loc] -
+ *   Localizer used by the default consent dialog (vscode.l10n in production).
  * @param {number} [options.debounceMs=250] - Debounce window for resolve calls.
  * @param {(binding: object) => void} [options.onChange] - Called after every
  *   state change.
@@ -69,6 +87,7 @@ function createWorkspaceBinding({
   vscode,
   baseUrlProvider,
   requestConsent,
+  loc = fillTemplate,
   debounceMs = 250,
   onChange,
   fetchImpl,
@@ -137,9 +156,9 @@ function createWorkspaceBinding({
     if (!vscode || !vscode.window || typeof vscode.window.showWarningMessage !== "function") {
       return false;
     }
-    const createLabel = "创建并绑定";
+    const createLabel = loc("Create and bind");
     const choice = await vscode.window.showWarningMessage(
-      `DSH workspace is not registered for ${cwd}`,
+      loc("DSH workspace is not registered for {cwd}", { cwd }),
       { modal: true },
       createLabel
     );

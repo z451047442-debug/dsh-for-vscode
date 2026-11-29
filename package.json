@@ -2,7 +2,7 @@
 	"name": "dsh-vs-sidebar",
 	"displayName": "%dsh.displayName%",
 	"description": "%dsh.ext.description%",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"publisher": "z451047442-debug",
 	"license": "MIT",
 	"pricing": "Free",
@@ -41,9 +41,10 @@
 		"test:unit": "node --test \"test/*.test.js\" \"test/unit/*.test.js\" \"runtime-integration/dsh-vscode-integration/test/*.test.js\"",
 		"test:package": "node scripts/check-package-contents.js",
 		"test:secrets": "node scripts/check-secrets.js",
+		"test:l10n": "node scripts/check-l10n.js",
 		"test:extension-host": "node test/extension-host/run.js",
 		"package": "vsce package --no-dependencies",
-		"check:w0": "npm run lint && npm run test:unit && npm run test:package && npm run test:secrets"
+		"check:w0": "npm run lint && npm run test:unit && npm run test:package && npm run test:secrets && npm run test:l10n"
 	},
 	"l10n": "./l10n",
 	"activationEvents": [
@@ -83,9 +84,9 @@
 		}
 	},
 	"devDependencies": {
-		"@types/vscode": "^1.106.0",
+		"@types/vscode": "1.106.0",
 		"@vscode/test-electron": "3.1.0",
-		"@vscode/vsce": "3.9.2"
+		"@vscode/vsce": "4.1.1"
 	},
 	"contributes": {
 		"viewsContainers": {

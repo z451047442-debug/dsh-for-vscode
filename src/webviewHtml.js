@@ -366,12 +366,15 @@ ${WEBVIEW_CSP_META}
           helloReceived = true;
         } else {
           handshakeMismatch = true;
+          // No human-readable error here: the inline webview script has no
+          // access to vscode.l10n, so the extension host localizes the
+          // mismatch from the ok:false signal instead of forwarding a fixed
+          // language string.
           vscode.postMessage({
             type: MESSAGE_TYPES.HELLO,
             channel: CHANNELS.INTERACTION,
             version: message.version,
             ok: false,
-            error: "Webview 桥版本不匹配",
           });
         }
         return;

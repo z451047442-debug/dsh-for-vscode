@@ -261,8 +261,8 @@ async function openInstancePanel({
     threadResult: (message) => threadAttachmentCoordinator?.handleResult(message),
     sessionChanged: (sessionId) => handleSessionChangedFromWeb(sessionId),
     handshakeError: (message) => {
-      const detail = message && message.error ? message.error : loc("Webview 桥版本不匹配");
-      setStatusBar("$(error) " + loc("Webview 桥版本不匹配"), detail);
+      const detail = message && message.error ? message.error : loc("Webview bridge version mismatch");
+      setStatusBar("$(error) " + loc("Webview bridge version mismatch"), detail);
     },
   }));
   panel.onDidChangeViewState((event) => {
@@ -1248,6 +1248,7 @@ async function setupCoreServer({ context, services }) {
     vscode,
     baseUrlProvider: () => currentServer && currentServer.url,
     fetchImpl: dshApiFetch,
+    loc,
   });
   notificationSubscriptions = [];
   notificationNotifier = null;
@@ -1637,8 +1638,8 @@ async function setupCoreSidebar({ context, services }) {
           threadResult: (message) => threadAttachmentCoordinator?.handleResult(message),
           sessionChanged: (sessionId) => handleSessionChangedFromWeb(sessionId),
           handshakeError: (message) => {
-            const detail = message && message.error ? message.error : loc("Webview 桥版本不匹配");
-            setStatusBar("$(error) " + loc("Webview 桥版本不匹配"), detail);
+            const detail = message && message.error ? message.error : loc("Webview bridge version mismatch");
+            setStatusBar("$(error) " + loc("Webview bridge version mismatch"), detail);
           },
         }));
         view.onDidDispose(() => {

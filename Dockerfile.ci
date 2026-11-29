@@ -1,5 +1,6 @@
 # Linux leg of the cross-platform test matrix (for machines with Docker).
-# The Windows/macOS legs run in GitHub Actions (.github/workflows/ci.yml).
+# This repository does not track .github/workflows/, so Windows/macOS E2E runs
+# are manual (see DEVELOPMENT.md §5/§6).
 #
 #   docker build -t dsh-ext-ci -f Dockerfile.ci .
 #   docker run --rm dsh-ext-ci

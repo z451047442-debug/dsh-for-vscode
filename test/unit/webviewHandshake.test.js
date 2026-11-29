@@ -163,7 +163,11 @@ test('framePage reports a version mismatch without removing the iframe', () => {
   const mismatch = page.postedToVscode.find((message) => message.type === 'dshWebviewHello');
   assert.ok(mismatch, 'version mismatch must be reported to the extension host');
   assert.strictEqual(mismatch.ok, false);
-  assert.match(mismatch.error, /版本不匹配/);
+  assert.strictEqual(
+    mismatch.error,
+    undefined,
+    'the webview must not forward a hardcoded language string; the host localizes it'
+  );
   assert.strictEqual(page.removed(), false, 'version mismatch must keep the iframe visible');
 });
 
@@ -181,7 +185,7 @@ test('webview message router forwards handshake errors when configured', () => {
     channel: 'dsh-vscode-interaction',
     version: 2,
     ok: false,
-    error: 'Webview 桥版本不匹配',
+    error: 'Webview bridge version mismatch',
   };
   assert.strictEqual(handle(mismatch), true);
   assert.deepStrictEqual(calls, [mismatch]);

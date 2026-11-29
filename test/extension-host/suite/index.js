@@ -11,6 +11,8 @@ async function run() {
   assert.strictEqual(extension.isActive, true);
 
   const commands = await vscode.commands.getCommands(true);
+  // Every command registered under the default feature configuration, except
+  // the two MCP commands, which require dsh.features.mcp-consume.
   const expectedCommands = [
     'dsh.openInBrowser',
     'dsh.restartServer',
@@ -19,10 +21,13 @@ async function run() {
     'dsh.addActiveFile',
     'dsh.addActiveSelection',
     'dsh.addFileToThread',
+    'dsh.addFolderToThread',
     'dsh.addSelectionToThread',
     'dsh.addProblems',
     'dsh.newSession',
     'dsh.switchSession',
+    'dsh.newInstance',
+    'dsh.restartClean',
     'dsh.capabilities',
     'dsh.cleanupOrphans',
     'dsh.diagnose',

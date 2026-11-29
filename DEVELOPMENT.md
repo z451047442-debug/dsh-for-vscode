@@ -1,7 +1,7 @@
 # 开发文档 / Development Guide
 
-> 适用版本：**1.0.0** · 扩展 ID：`z451047442-debug.dsh-vs-sidebar`
-> Applies to release **1.0.0** · Extension ID: `z451047442-debug.dsh-vs-sidebar`
+> 适用版本：**1.0.1** · 扩展 ID：`z451047442-debug.dsh-vs-sidebar`
+> Applies to release **1.0.1** · Extension ID: `z451047442-debug.dsh-vs-sidebar`
 
 本文件面向参与本项目的开发者：架构、目录、开发环境、测试、打包与发布流程。面向用户的使用说明见 [README.md](README.md) / [README.zh-CN.md](README.zh-CN.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 For contributors: architecture, layout, setup, testing, packaging and release. User documentation lives in the READMEs; changes in the changelog.
@@ -18,7 +18,7 @@ dsh-for-vscode 是一个 VS Code 扩展：在辅助侧栏（secondary sidebar）
 
 ```text
 src/                          扩展宿主（CommonJS）
-  extension.js                入口与装配层：激活、命令、webview、生命周期（约 2.4k 行）
+  extension.js                入口与装配层：激活、命令、webview、生命周期（约 2.3k 行）
   featureRegistry.js          L0/L1/L2 特性注册、故障隔离、LIFO teardown
   lifecycle.js                串行化生命周期队列（shutdown 后拒绝新任务）
   serverManager.js            dsh web 进程管理：探测/启动/停止/端口扫描/实例注册表
@@ -57,7 +57,7 @@ runtime-integration/dsh-vscode-integration/   DSH 侧 ESM 插件
   lib/linkRoutes.js           /api/vscode/open-link 路由
   lib/embedAuth.js            嵌入认证
   test/                       DSH 侧测试（83 用例）
-scripts/                      质量门脚本（lint / 包内容 / 密钥扫描）
+scripts/                      质量门脚本（lint / 包内容 / 密钥扫描 / l10n）
 test/                         扩展侧测试（单元/集成 + extension-host E2E）
 l10n/                         本地化 bundle
 media/                        图标与截图
@@ -85,9 +85,12 @@ media/                        图标与截图
 
 解析顺序（`dsh.launch.method` = `auto` 时）：
 
-1. `dsh.executablePath` 显式指定（可执行文件 / 包目录 / shim，优先级最高）
-2. 本地发现（`localRuntimeResolver` / `npmRuntime`，PATH 与 npm 全局）
-3. 托管运行时（`runtimeProvisioner`）：检查缓存 → 下载官方 DSH 与专用 Node.js → `runtimeArtifact` 校验 sha256/平台/架构 → `runtimeInstaller` 安装到扩展全局存储
+1. 设置了 `dsh.runtime.manifestUrl`：`runtimeProvisioner` 按清单下载/校验制品（`runtimeDownloader` → `runtimeArtifact` 校验 sha256/平台/架构 → `runtimeInstaller` 安装到扩展全局存储）；缓存命中且版本一致时直接复用。未设置时该路径不参与。
+2. 本地发现（`localRuntimeResolver`）：`dsh.executablePath` → `dsh.local.packageRoot` → PATH / npm 全局安装的官方包。
+3. `auto` 模式下本地发现报 `RUNTIME_NOT_INSTALLED` / `RUNTIME_NODE_MISSING` 时，回退到 PATH 上的 `dsh.launch.command`（默认 `dsh`）。
+4. 仍无可用运行时且没有显式运行时候选配置：`npmRuntime` 自动安装——下载官方 Node.js，用其自带 npm 安装固定版本的 `@deepseek-ai/dsh`（`dsh.runtime.version` 可 pin），版本自检后原子落盘到扩展全局存储。
+
+`dsh.launch.method=command` 跳过上述托管解析，直接执行 `dsh.launch.command`；`managed` 模式不回退到命令。
 
 启动参数由 `managedRuntimeLaunch` 生成（`dsh web`、`--no-open` 兼容处理等），交给 `ServerManager` spawn。
 
@@ -156,11 +159,12 @@ npm install          # 仅 devDependencies：@types/vscode、@vscode/test-electr
 | 命令 | 内容 |
 |---|---|
 | `npm run lint` | 对 `src` / `test` / `scripts` / `runtime-integration` 的 JS 执行 `node --check`，并解析 7 个 JSON 文件 |
-| `npm test` / `npm run test:unit` | 扩展侧 + DSH 侧全部 Node 测试（1.0.0 基线 **557 用例**：555 通过、2 跳过） |
+| `npm test` / `npm run test:unit` | 扩展侧 + DSH 侧全部 Node 测试（1.0.1 基线 **557 用例**：555 通过、2 跳过） |
 | `npm run test:package` | `vsce ls --no-dependencies` 包内容门禁（禁止项 + 必含清单） |
 | `npm run test:secrets` | 密钥扫描（DSH bridge token、Bearer、OpenAI/AWS key、私钥、密码字面量） |
-| `npm run test:extension-host` | 扩展宿主 E2E：下载 VS Code 1.106，验证激活与 14 个命令注册 |
-| `npm run check:w0` | 上述 lint + unit + package + secrets 的组合门 |
+| `npm run test:l10n` | l10n 一致性门禁：中英键集合一致、启动错误模板齐全、`loc()` 字面量都有翻译、无未使用键 |
+| `npm run test:extension-host` | 扩展宿主 E2E：下载 VS Code 1.106，验证激活与 17 个默认命令注册 |
+| `npm run check:w0` | 上述 lint + unit + package + secrets + l10n 的组合门 |
 
 测试设计：
 
@@ -175,7 +179,8 @@ npm install          # 仅 devDependencies：@types/vscode、@vscode/test-electr
 - `check:w0` 是提交前的最低门槛；发布前再加 `test:extension-host`。
 - 包内容门禁由 `scripts/check-package-contents.js` 基于真实的 `vsce ls` 清单校验：禁止 `test/`、`scripts/`、`docs/`、`node_modules/`、`.env`、密钥文件等；并要求关键源码/插件文件在包内。
 - 密钥扫描覆盖全部文本文件；测试夹具可用 `// allow-secret-scan` 注释放行单行。
-- 容器 CI：`Dockerfile.ci`（`node:24-slim`）执行 `npm ci` → `check:w0` → `sh -c 'npm run test:unit'`。仓库策略不跟踪 `.github/workflows/`。
+- l10n 门禁由 `scripts/check-l10n.js` 校验中英键集合、启动错误模板、`loc()` 字面量与未使用键；运行时拼接的键加入脚本内的 `DYNAMIC_KEYS` 白名单。
+- 容器 CI：`Dockerfile.ci`（`node:24-slim`）执行 `npm ci` → `check:w0` → `sh -c 'npm run test:unit'`。仓库策略不跟踪 `.github/workflows/`，因此没有托管 CI；Windows/macOS 的 E2E 需在对应机器上手动运行。
 
 ## 7. 构建与打包 / Build & Packaging
 
@@ -204,10 +209,10 @@ code --install-extension dsh-vs-sidebar-<version>.vsix
 
 ### 7.2 产物与包内容
 
-产物：`dsh-vs-sidebar-<version>.vsix`（1.0.0 约 1.5 MB）。`--no-dependencies` 是因为**没有运行时 npm 依赖**。
+产物：`dsh-vs-sidebar-<version>.vsix`（1.0.1 约 1.5 MB）。`--no-dependencies` 是因为**没有运行时 npm 依赖**。
 
 - `.vscodeignore` 排除测试、脚本、开发文档、仓库元数据、`.vscode-test` 等；包内保留 `src/`、`runtime-integration/`、`media/`、`l10n/`、README、CHANGELOG、LICENSE、`package*.json`。
-- 包内容以 `npm run test:package` 为准（1.0.0 基线：92 个文件）。
+- 包内容以 `npm run test:package` 为准（1.0.1 基线：92 个文件）。
 - 用户安装方式见 README 的 Install 章节：方法一（从远程仓库一行命令安装）与方法二（下载 VSIX 后手动安装）。
 
 ## 8. 发布流程 / Release workflow

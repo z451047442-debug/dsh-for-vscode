@@ -353,7 +353,11 @@ test('B2 QA HELLO version above supported posts handshakeError and keeps the ifr
   const mismatch = page.postedToVscode.find((message) => message.type === protocol.MESSAGE_TYPES.HELLO);
   assert.ok(mismatch);
   assert.strictEqual(mismatch.ok, false);
-  assert.match(mismatch.error, /版本不匹配/);
+  assert.strictEqual(
+    mismatch.error,
+    undefined,
+    'the webview must not forward a hardcoded language string; the host localizes it'
+  );
   assert.strictEqual(page.removed(), false);
 });
 

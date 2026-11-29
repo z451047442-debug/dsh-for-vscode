@@ -1,0 +1,6 @@
+{
+    "dsh.bridge.terminal": true,
+    "dsh.bridge.ui": true,
+    "dsh.bridge.editorRead": true,
+    "dsh.features.mcp-consume": true
+}

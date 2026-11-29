@@ -1,7 +1,7 @@
 # Known Issues / 问题记录
 
-> 更新日期：2026-11-29 · 对应版本：**1.0.0** · 当前**无未修复已知问题**
-> Updated 2026-11-29 · tracks release **1.0.0** · **no open known issues**
+> 更新日期：2026-11-29 · 对应版本：**1.0.1** · 当前**无未修复已知问题**
+> Updated 2026-11-29 · tracks release **1.0.1** · **no open known issues**
 
 ## 验收提示 / Verification notes
 
