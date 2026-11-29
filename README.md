@@ -18,8 +18,30 @@ Embeds the full DSH web UI in the VS Code auxiliary sidebar: every window automa
 
 ## 📦 Install
 
-- **Marketplace (recommended)**: search **DeepSeek Harness** (publisher z451047442-debug) in the Extensions view, or `code --install-extension z451047442-debug.dsh-vs-sidebar`
-- **VSIX**: download from [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases) → `Extensions: Install from VSIX...`
+This project is distributed through **GitHub Releases** — no Marketplace account or VSIX store is involved.
+
+1. Download the latest VSIX from [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest). `dsh-vs-sidebar.vsix` is the stable alias; `dsh-vs-sidebar-<version>.vsix` is the versioned build.
+2. Install it and reload the window.
+
+**Windows (PowerShell)**
+
+```powershell
+$v = "$env:TEMP\dsh-vs-sidebar.vsix"; Invoke-WebRequest https://github.com/z451047442-debug/dsh-for-vscode/releases/latest/download/dsh-vs-sidebar.vsix -OutFile $v; code --install-extension $v
+```
+
+**macOS / Linux**
+
+```bash
+curl -fL -o /tmp/dsh-vs-sidebar.vsix https://github.com/z451047442-debug/dsh-for-vscode/releases/latest/download/dsh-vs-sidebar.vsix && code --install-extension /tmp/dsh-vs-sidebar.vsix
+```
+
+**GitHub CLI**
+
+```bash
+gh release download --repo z451047442-debug/dsh-for-vscode --pattern 'dsh-vs-sidebar.vsix' --dir /tmp && code --install-extension /tmp/dsh-vs-sidebar.vsix
+```
+
+No `code` CLI on PATH? Use the Extensions view → `⋯` → **Install from VSIX...** after downloading the file.
 
 With `dsh.autoStart` enabled, the extension checks for DSH when VS Code starts. On a first install it downloads Node.js and the official `@deepseek-ai/dsh` package into VS Code’s extension storage, then starts `dsh web`. A failed download can be retried from the sidebar. Set `dsh.runtime.version` to an exact npm version to pin the automatic installation.
 

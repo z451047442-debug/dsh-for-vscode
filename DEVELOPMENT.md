@@ -200,14 +200,17 @@ npx vsce package --no-dependencies
 4. 提交：`git commit -m "release: vX.Y.Z"`。
 5. 打附注 tag：`git tag -a vX.Y.Z -m "dsh-for-vscode X.Y.Z"`。
 6. 推送：`git push && git push origin vX.Y.Z`。
-7. 构建并发布 GitHub Release（附 VSIX）：
+7. 构建并发布 GitHub Release（附 VSIX，并上传稳定别名，供 `releases/latest/download/dsh-vs-sidebar.vsix` 使用）：
    ```bash
    npx vsce package --no-dependencies
-   gh release create vX.Y.Z dsh-vs-sidebar-X.Y.Z.vsix \
+   cp dsh-vs-sidebar-X.Y.Z.vsix dsh-vs-sidebar.vsix
+   gh release create vX.Y.Z dsh-vs-sidebar-X.Y.Z.vsix dsh-vs-sidebar.vsix \
      --title "dsh-for-vscode X.Y.Z" --notes "发行说明…"
    ```
 
-### Marketplace 发布（需要账号授权）
+### Marketplace 发布（可选，当前未上架）
+
+本项目当前以 GitHub Releases 分发，无需 Marketplace；以下步骤仅在将来需要上架时使用。
 
 1. 在 <https://marketplace.visualstudio.com/manage> 用 Microsoft 账号创建 publisher，ID 必须为 **`z451047442-debug`**（与 `package.json` 一致）。
 2. 在 Azure DevOps 创建 PAT（Organization: All accessible；Scope: **Marketplace → Manage**）。

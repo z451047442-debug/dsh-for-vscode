@@ -18,8 +18,30 @@
 
 ## 📦 安装
 
-- **Marketplace（推荐）**：扩展视图搜索 **DeepSeek Harness**（发布者 z451047442-debug），或 `code --install-extension z451047442-debug.dsh-vs-sidebar`
-- **VSIX**：从 [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases) 下载 → `Extensions: Install from VSIX...`
+本项目通过 **GitHub Releases** 分发，无需 Marketplace 账号或应用商店。
+
+1. 从 [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest) 下载最新 VSIX：`dsh-vs-sidebar.vsix` 为稳定别名，`dsh-vs-sidebar-<版本>.vsix` 为带版本号的构建。
+2. 安装后重载窗口。
+
+**Windows（PowerShell）**
+
+```powershell
+$v = "$env:TEMP\dsh-vs-sidebar.vsix"; Invoke-WebRequest https://github.com/z451047442-debug/dsh-for-vscode/releases/latest/download/dsh-vs-sidebar.vsix -OutFile $v; code --install-extension $v
+```
+
+**macOS / Linux**
+
+```bash
+curl -fL -o /tmp/dsh-vs-sidebar.vsix https://github.com/z451047442-debug/dsh-for-vscode/releases/latest/download/dsh-vs-sidebar.vsix && code --install-extension /tmp/dsh-vs-sidebar.vsix
+```
+
+**GitHub CLI**
+
+```bash
+gh release download --repo z451047442-debug/dsh-for-vscode --pattern 'dsh-vs-sidebar.vsix' --dir /tmp && code --install-extension /tmp/dsh-vs-sidebar.vsix
+```
+
+`code` 命令不在 PATH 中？下载后使用扩展视图 → `⋯` → **Install from VSIX...** 手动安装。
 
 启用 `dsh.autoStart` 后，扩展会在 VS Code 启动时检测 DSH。首次安装会将 Node.js 和官方 `@deepseek-ai/dsh` 下载到 VS Code 扩展存储目录，随后启动 `dsh web`。下载失败时可以在侧边栏重试。自动安装的版本可以通过 `dsh.runtime.version` 指定，填写确切的 npm 版本号。
 
