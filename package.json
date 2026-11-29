@@ -1,0 +1,453 @@
+{
+	"name": "dsh-vs-sidebar",
+	"displayName": "%dsh.displayName%",
+	"description": "%dsh.ext.description%",
+	"version": "1.0.0",
+	"publisher": "z451047442-debug",
+	"license": "MIT",
+	"pricing": "Free",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/z451047442-debug/dsh-for-vscode.git"
+	},
+	"homepage": "https://github.com/z451047442-debug/dsh-for-vscode#readme",
+	"bugs": {
+		"url": "https://github.com/z451047442-debug/dsh-for-vscode/issues"
+	},
+	"keywords": [
+		"deepseek",
+		"deepseek harness",
+		"dsh",
+		"ai agent",
+		"coding agent",
+		"sidebar",
+		"webview"
+	],
+	"categories": [
+		"Other"
+	],
+	"galleryBanner": {
+		"color": "#0e639c",
+		"theme": "dark"
+	},
+	"icon": "media/deepseek.png",
+	"engines": {
+		"vscode": "^1.106.0"
+	},
+	"main": "src/extension.js",
+	"scripts": {
+		"lint": "node scripts/lint.js",
+		"test": "node --test \"test/*.test.js\" \"test/unit/*.test.js\" \"runtime-integration/dsh-vscode-integration/test/*.test.js\"",
+		"test:unit": "node --test \"test/*.test.js\" \"test/unit/*.test.js\" \"runtime-integration/dsh-vscode-integration/test/*.test.js\"",
+		"test:package": "node scripts/check-package-contents.js",
+		"test:secrets": "node scripts/check-secrets.js",
+		"test:extension-host": "node test/extension-host/run.js",
+		"check:w0": "npm run lint && npm run test:unit && npm run test:package && npm run test:secrets"
+	},
+	"l10n": "./l10n",
+	"activationEvents": [
+		"onStartupFinished",
+		"onView:dsh.webview",
+		"onCommand:dsh.openInBrowser",
+		"onCommand:dsh.restartServer",
+		"onCommand:dsh.stopServer",
+		"onCommand:dsh.focusSidebar",
+		"onCommand:dsh.addActiveFile",
+		"onCommand:dsh.addActiveSelection",
+		"onCommand:dsh.addSelectionToThread",
+		"onCommand:dsh.addFileToThread",
+		"onCommand:dsh.addFolderToThread",
+		"onCommand:dsh.addProblems",
+		"onCommand:dsh.newSession",
+		"onCommand:dsh.switchSession",
+		"onCommand:dsh.capabilities",
+		"onCommand:dsh.diagnose",
+		"onCommand:dsh.cleanupOrphans",
+		"onCommand:dsh.restartClean",
+		"onCommand:dsh.newInstance",
+		"onCommand:dsh.mcp.refresh",
+		"onCommand:dsh.mcp.forgetConsent"
+	],
+	"extensionKind": [
+		"workspace"
+	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false,
+			"description": "%dsh.cap.untrusted%"
+		},
+		"virtualWorkspaces": {
+			"supported": false,
+			"description": "%dsh.cap.virtual%"
+		}
+	},
+	"devDependencies": {
+		"@types/vscode": "^1.106.0",
+		"@vscode/test-electron": "3.1.0",
+		"@vscode/vsce": "3.9.2"
+	},
+	"contributes": {
+		"viewsContainers": {
+			"secondarySidebar": [
+				{
+					"id": "dsh-sidebar",
+					"title": "%dsh.view.title%",
+					"icon": "media/deepseek.svg"
+				}
+			]
+		},
+		"views": {
+			"dsh-sidebar": [
+				{
+					"type": "webview",
+					"id": "dsh.webview",
+					"name": "%dsh.view.name%"
+				}
+			]
+		},
+		"commands": [
+			{
+				"command": "dsh.openInBrowser",
+				"title": "%dsh.cmd.openInBrowser%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.restartServer",
+				"title": "%dsh.cmd.restartServer%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.stopServer",
+				"title": "%dsh.cmd.stopServer%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.focusSidebar",
+				"title": "%dsh.cmd.focusSidebar%",
+				"category": "%dsh.cmd.category%",
+				"icon": {
+					"light": "media/deepseek-light.svg",
+					"dark": "media/deepseek-dark.svg"
+				}
+			},
+			{
+				"command": "dsh.addActiveFile",
+				"title": "%dsh.cmd.addActiveFile%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.addActiveSelection",
+				"title": "%dsh.cmd.addActiveSelection%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.addSelectionToThread",
+				"title": "%dsh.cmd.addSelectionToThread%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.addFileToThread",
+				"title": "%dsh.cmd.addFileToThread%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.addFolderToThread",
+				"title": "%dsh.cmd.addFolderToThread%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.addProblems",
+				"title": "%dsh.cmd.addProblems%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.newSession",
+				"title": "%dsh.cmd.newSession%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.switchSession",
+				"title": "%dsh.cmd.switchSession%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.capabilities",
+				"title": "%dsh.cmd.capabilities%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.diagnose",
+				"title": "%dsh.cmd.diagnose%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.cleanupOrphans",
+				"title": "%dsh.cmd.cleanupOrphans%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.restartClean",
+				"title": "%dsh.cmd.restartClean%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.newInstance",
+				"title": "%dsh.cmd.newInstance%",
+				"category": "%dsh.cmd.category%",
+				"icon": {
+					"light": "media/deepseek-light.svg",
+					"dark": "media/deepseek-dark.svg"
+				}
+			},
+			{
+				"command": "dsh.mcp.refresh",
+				"title": "%dsh.cmd.mcp.refresh%",
+				"category": "%dsh.cmd.category%"
+			},
+			{
+				"command": "dsh.mcp.forgetConsent",
+				"title": "%dsh.cmd.mcp.forgetConsent%",
+				"category": "%dsh.cmd.category%"
+			}
+		],
+		"keybindings": [
+			{
+				"command": "dsh.focusSidebar",
+				"key": "ctrl+alt+b",
+				"when": "!terminalFocus"
+			},
+			{
+				"command": "dsh.newInstance",
+				"key": "ctrl+alt+n",
+				"mac": "cmd+alt+n",
+				"when": "!terminalFocus"
+			},
+			{
+				"command": "dsh.addSelectionToThread",
+				"key": "ctrl+l",
+				"mac": "cmd+l",
+				"when": "config.dsh.keybindings.ctrlL && editorTextFocus"
+			}
+		],
+		"menus": {
+			"view/title": [
+				{
+					"command": "dsh.newInstance",
+					"when": "config.dsh.multiInstance.entry && view == dsh.webview",
+					"group": "navigation@10"
+				}
+			],
+			"editor/title": [
+				{
+					"command": "dsh.focusSidebar",
+					"group": "navigation@40"
+				}
+			],
+			"editor/context": [
+				{
+					"command": "dsh.addFileToThread",
+					"when": "resourceScheme == file",
+					"group": "dsh@1"
+				},
+				{
+					"command": "dsh.addSelectionToThread",
+					"when": "editorHasSelection && resourceScheme == file",
+					"group": "dsh@10"
+				}
+			],
+			"editor/title/context": [
+				{
+					"command": "dsh.addFileToThread",
+					"group": "dsh@1",
+					"when": "resourceScheme == file"
+				}
+			],
+			"explorer/context": [
+				{
+					"command": "dsh.addFileToThread",
+					"group": "dsh@1",
+					"when": "!explorerResourceIsFolder && resourceScheme == file"
+				},
+				{
+					"command": "dsh.addFolderToThread",
+					"group": "dsh@2",
+					"when": "explorerResourceIsFolder && resourceScheme == file"
+				}
+			]
+		},
+		"configuration": {
+			"title": "%dsh.cfg.title%",
+			"properties": {
+				"dsh.port": {
+					"type": "number",
+					"minimum": 1,
+					"maximum": 65535,
+					"default": 3080,
+					"description": "%dsh.cfg.port%"
+				},
+				"dsh.host": {
+					"type": "string",
+					"enum": [
+						"127.0.0.1"
+					],
+					"default": "127.0.0.1",
+					"description": "%dsh.cfg.host%"
+				},
+				"dsh.autoStart": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.autoStart%"
+				},
+				"dsh.profile": {
+					"type": "string",
+					"default": "web",
+					"pattern": "^[A-Za-z0-9._-]{1,64}$",
+					"scope": "window",
+					"description": "%dsh.cfg.profile%"
+				},
+				"dsh.home.mode": {
+					"type": "string",
+					"enum": [
+						"shared",
+						"isolated"
+					],
+					"default": "shared",
+					"scope": "machine",
+					"description": "%dsh.cfg.home.mode%"
+				},
+				"dsh.home.path": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "%dsh.cfg.home.path%"
+				},
+				"dsh.closePolicy": {
+					"type": "string",
+					"enum": [
+						"onVscodeExit",
+						"onViewClose",
+						"never"
+					],
+					"default": "onVscodeExit",
+					"description": "%dsh.cfg.closePolicy%"
+				},
+				"dsh.local.packageRoot": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "%dsh.cfg.local.packageRoot%"
+				},
+				"dsh.local.nodePath": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "%dsh.cfg.local.nodePath%"
+				},
+				"dsh.executablePath": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "%dsh.cfg.executablePath%"
+				},
+				"dsh.launch.method": {
+					"type": "string",
+					"enum": [
+						"auto",
+						"managed",
+						"command"
+					],
+					"default": "auto",
+					"scope": "machine",
+					"description": "%dsh.cfg.launch.method%"
+				},
+				"dsh.launch.command": {
+					"type": "string",
+					"default": "dsh",
+					"scope": "machine",
+					"description": "%dsh.cfg.launch.command%"
+				},
+				"dsh.extraArgs": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"scope": "machine",
+					"description": "%dsh.cfg.extraArgs%"
+				},
+				"dsh.runtime.manifestUrl": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "%dsh.cfg.runtime.manifestUrl%"
+				},
+				"dsh.runtime.version": {
+					"type": "string",
+					"default": "",
+					"description": "%dsh.cfg.runtime.version%"
+				},
+				"dsh.features.clipboard-bridge": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.features.clipboard-bridge%"
+				},
+				"dsh.features.thread-attachment": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.features.thread-attachment%"
+				},
+				"dsh.features.editor-links": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.features.editor-links%"
+				},
+				"dsh.features.statusbar-basic": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.features.statusbar-basic%"
+				},
+				"dsh.features.theme-follow": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.features.theme-follow%"
+				},
+				"dsh.features.mcp-consume": {
+					"type": "boolean",
+					"default": false,
+					"description": "%dsh.cfg.features.mcp-consume%"
+				},
+				"dsh.features.call-export": {
+					"type": "boolean",
+					"default": false,
+					"scope": "machine",
+					"description": "%dsh.cfg.features.call-export%"
+				},
+				"dsh.keybindings.ctrlL": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.keybindings.ctrlL%"
+				},
+				"dsh.multiInstance.entry": {
+					"type": "boolean",
+					"default": true,
+					"description": "%dsh.cfg.multiInstance.entry%"
+				},
+				"dsh.bridge.terminal": {
+					"type": "boolean",
+					"default": false,
+					"description": "%dsh.cfg.bridge.terminal%"
+				},
+				"dsh.bridge.editorRead": {
+					"type": "boolean",
+					"default": false,
+					"description": "%dsh.cfg.bridge.editorRead%"
+				},
+				"dsh.bridge.ui": {
+					"type": "boolean",
+					"default": false,
+					"description": "%dsh.cfg.bridge.ui%"
+				}
+			}
+		}
+	}
+}

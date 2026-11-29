@@ -1,0 +1,2398 @@
+"use strict";
+/**
+ * DeepSeek Harness Sidebar — VS Code extension entry point.
+ *
+ * Wiring layer only:
+ *  - reads the dsh.* configuration (host/port/autoStart/closePolicy/runtime)
+ *  - resolves the managed runtime before every autoStart, then ensures one
+ *    window-owned local DSH web server exists (or, when autoStart is disabled,
+ *    reuses a user-managed configured endpoint)
+ *  - renders the DSH web UI inside the auxiliary-bar webview via an iframe
+ *  - provides the openInBrowser / restartServer / stopServer / focusSidebar commands
+ *  - starts the server at VS Code startup (onStartupFinished) when autoStart
+ *    is on, even if the sidebar view is never opened
+ *  - honors a configurable close policy (onVscodeExit / onViewClose / never)
+ *    and a single serialized reconciler for config/workspace changes
+ *
+ * Zero npm dependencies. CommonJS.
+ */
+const path = require("node:path");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const { execFileSync, spawn } = require("node:child_process");
+const {
+  ServerManager,
+  ServerError,
+  CLOSE_POLICIES,
+  killProcessTree,
+  normalizeClosePolicy,
+  shouldStopOnViewClose,
+  reconcileConfigChange,
+} = require("./serverManager");
+const { ensureManagedRuntime } = require("./runtimeProvisioner");
+const { resolveLocalDshRuntime } = require("./localRuntimeResolver");
+const { installNpmRuntime, resolveNpmRuntime } = require("./npmRuntime");
+const { normalizeLaunchMethod, resolveCommandRuntime } = require("./launchMethodResolver");
+const { discoverDshWebPorts: defaultDiscoverDshWebPorts } = require("./processDiscovery");
+const { STARTUP_ERRORS, isRetryableStartupError, renderStartupError } = require("./startupErrors");
+const { deriveVscodeCapabilities } = require("./vscodeCapabilities");
+const { deriveFeatureFlags, deriveRuntimeIssues } = require("./dshCompat");
+const { framePage, statusPage, safeHttpUrl } = require("./webviewHtml");
+const {
+  listSessions,
+  createSession,
+  rootSessionItems,
+  reuseBlankSession,
+  buildQuickPickItems,
+  showSessionQuickPick,
+  sessionIdFromValue,
+  DshSessionError,
+} = require("./sessionNavigation");
+const { startTextDocumentBridge } = require("./textDocumentBridge");
+const { createNotifier } = require("./ch1/notifier");
+const { VersionedBridgeServer } = require("./versionedBridgeServer");
+const { createBridgeWorkspaceIdentity } = require("./bridgeWorkspace");
+const { DEFAULT_HOST, DEFAULT_PORT, VIEW_ID, CONTAINER_ID, HEARTBEAT_WRITE_MS, WATCHDOG_ENV } = require("./types");
+const { createVscodeFacade } = require("./vscodeFacade");
+const { createWebviewMessageHandler, DSH_THEME_CHANGED } = require("./webviewMessages");
+const {
+  handleInteractionRequest,
+  parseInteractionRequest,
+} = require('./interactionBridge');
+const { installDshIntegration } = require('./dshIntegration');
+const { ensureHmrDisabled } = require('./hmrGuard');
+const { ensureResolvableBundles } = require('./profileBundleGuard');
+const { createAuthedFetch } = require('./dshWebAuth');
+const {
+  ThreadAttachmentCoordinator,
+  formatFileAttachment,
+  formatFolderAttachment,
+  formatSelectionAttachment,
+} = require('./threadAttachment');
+const { createCommandShell, NullAdapter } = require('./commands/shell');
+const {
+  createAddFileToThreadCommand,
+  createAddFolderToThreadCommand,
+} = require('./commands/addFileToThread');
+const { createCleanupOrphansCommand } = require('./commands/cleanupOrphans');
+const { buildDiagnoseReport, showDiagnoseQuickPick } = require('./diagnose/report');
+const { createWorkspaceContext } = require("./workspaceContext");
+const { createWorkspaceBinding, BINDING_STATES } = require("./context/workspaceBinding");
+const { createEditorContext } = require("./editorContext");
+const { createV3Handlers } = require("./bridge/v3");
+const callExportJournal = require("./callExportJournal");
+const { createMcpManager } = require("./mcp/manager");
+const { createConsentGate } = require("./mcp/consent");
+const {
+  createExtensionBridgeHandlers,
+  detectProviderStates,
+  diagnosticSnapshot,
+} = require("./providerDetector");
+const { writeCleanOverlay, writeEmbedOverlay } = require("./embedOverlay");
+const {
+  HOME_MODES,
+  bindRuntimeHome,
+  migrateLegacyHomeMode,
+  resolveDshHome,
+} = require('./dshHome');
+const { LifecycleQueue } = require("./lifecycle");
+const { createFeatureRegistry } = require("./featureRegistry");
+
+// Startup/connect retry semantics are centralized in src/startupErrors.js:
+// classified codes decide Retry enablement, unknown codes stay retryable.
+
+let vscode = null; // injected during activation; avoids loading vscode in node:test
+let hostContext = null; // workspace/config facade bound during activation
+let manager = null; // ServerManager instance (created in activate)
+let currentServer = null; // RunningServer | null
+// Shared auth-aware fetch for every DSH /api consumer (session create/list/
+// and workspace binding). On dsh 0.1.2+
+// the server's auth fence requires a Cookie minted from the launch token;
+// on older runtimes tokenProvider yields null and this is a pass-through.
+const dshApiFetch = createAuthedFetch({
+  fetchImpl(input, init = {}) {
+    const signals = [AbortSignal.timeout(15_000), runtimeAbort.signal];
+    if (init.signal) signals.push(init.signal);
+    return fetch(input, { ...init, signal: AbortSignal.any(signals) });
+  },
+  tokenProvider: () => (currentServer && typeof currentServer.authToken === 'string' ? currentServer.authToken : null),
+});
+let currentExternalUrl = null; // client-reachable URL (forwarded in remote workspaces)
+let currentSessionId = null; // DSH session id to pass to the iframe (dsh_session)
+let currentDshTheme = null; // active VS Code theme ('dark'|'light') for dsh_theme / dshThemeChanged
+let currentView = null; // vscode.WebviewView | null
+let statusBar = null; // vscode.StatusBarItem | null
+let boundCwd = null; // workspace root the current server is bound to (null = none)
+let lastConfig = null; // last config snapshot used for change detection (reconciler)
+let restartPromptTimer = null; // A2/U2: debounced "Restart now?" prompt for injection-class settings
+let lifecycle = null; // the one queue for every lifecycle transition
+let automaticStartBlocked = false; // a failed or stopped window needs an explicit retry
+let connecting = false;
+let lastSidebarPage = null;
+
+/** Track DSH session switches without reloading the iframe. */
+function handleSessionChangedFromWeb(sessionId) {
+  const next = sessionIdFromValue(sessionId);
+  if (!next || next === currentSessionId) return;
+  currentSessionId = next;
+  try { workspaceBinding?.setActiveSession?.(next); } catch { /* advisory */ }
+}
+
+let textDocumentBridge = null; // per-window authenticated DSH -> vscode.window bridge
+let versionedBridge = null; // per-window versioned JSON-RPC bridge
+let notificationNotifier = null; // CH1 v2 metadata notification coalescer
+let notificationSubscriptions = []; // selection/diagnostics event disposables
+let editorContext = null; // per-window approved editor attachments backing vscode/editor methods
+let mcpManager = null; // S2b MCP consume aggregator (created in L0, no side effects)
+let mcpConsentGate = null; // S2b per-server consent gate (created in L0)
+let callExportJournalInstance = null; // E-T2b callExport journal (created in L0, wired into v3)
+let embedPatchPath = null; // generated --patch overlay applied to extension-owned DSH children
+let runtimeStorageRoot = null; // managed runtime storage under VS Code global storage
+let activeDshHome = null; // effective shared/isolated DSH user-data home
+let activeDshHomeInfo = null; // effective mode/path/source for diagnostics
+let ensureRuntime = null; // resolves/verifies (and optionally provisions) the managed runtime
+let discoverRunningDshWebPorts = null; // process-scan fallback for silent ports (injectable)
+let workspaceBinding = null; // SM-2 workspace registry binding (created in activate)
+let runtimeAbort = new AbortController(); // cancels in-flight runtime provisioning on deactivate
+let threadAttachmentCoordinator = null; // owning-window request/ack bridge into the DSH composer
+let injectedDependencies = {}; // activation seams shared with the feature setups (deps stays { context, services })
+let registry = null; // R25 feature registry (created in activateWithDependencies)
+let featureFailures = []; // R25 [{ id, error, at }] folded into dsh.diagnose
+const instancePanels = new Map(); // R16: instanceId -> { panel, server } (shared child, per-panel session)
+let instanceSeq = 0; // R16: monotonically increasing instance counter
+let lastFocusedInstanceId = null; // R16: most recently focused DSH surface (null = sidebar)
+let interactionHandlers = []; // webview interaction routers registered by L1/L2 features
+let cleanMode = false; // D1 clean-restart mode: spawns with vscode-clean.overlay.yml
+let cleanPatchPath = null; // absolute clean overlay currently in effect
+let pendingCleanRestart = false; // status-page Retry maps to Restart-Clean on HEALTH_TIMEOUT/SPAWN_EXITED_EARLY
+let selfHealCount = 0;
+// C1 watchdog / diagnostics:
+let outputChannel = null; // vscode.window.createOutputChannel("DSH"); last link of the §3 degradation chain
+let ownerWindowId = null; // stable window identity (vscode.env.windowId or derived)
+let heartbeatFilePath = null; // per-window heartbeat path injected via DSH_VSCODE_HEARTBEAT_PATH
+let heartbeatTimer = null; // 10s heartbeat writer
+let ownerStartTs = null; // extension-host process start timestamp (PID-reuse guard)
+
+async function waitForResolvedView(timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!currentView && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return currentView;
+}
+
+/**
+ * R16: composer webview for thread attachments — the most recently focused
+ * DSH surface wins: an active instance panel, else the sidebar view. A panel
+ * that was disposed is never returned (it is removed from the map on dispose).
+ */
+function focusedComposerWebview() {
+  const inst = lastFocusedInstanceId === null ? null : instancePanels.get(lastFocusedInstanceId);
+  if (inst && inst.panel) return inst.panel.webview;
+  return currentView ? currentView.webview : null;
+}
+
+/**
+ * R16 (D7, revised): open one extra DSH surface as an editor-area
+ * WebviewPanel. Architecture: ONE DSH child process per VS Code window serves
+ * every surface (sidebar + panels); each panel gets its own DSH session via
+ * dsh_session, mirroring how the sidebar itself is served. No second process
+ * is spawned and nothing is stopped when a panel closes — closing a panel
+ * releases its session handle only.
+ *
+ * @param {object} deps
+ * @param {object} deps.server - RunningServer handle of the shared child.
+ * @param {Function} [deps.createSessionFn] - injectable session creator (tests).
+ * @param {object} [deps.vscode] - injectable VS Code facade (tests).
+ * @returns {Promise<void>}
+ */
+async function openInstancePanel({
+  server = currentServer,
+  createSessionFn = (baseUrl, opts = {}) => createSession(baseUrl, { fetchImpl: dshApiFetch, ...opts }),
+  vscode: facade = vscode,
+} = {}) {
+  if (server === null) {
+    facade.window.showInformationMessage(loc("Connect the DSH sidebar before opening extra instances."));
+    return;
+  }
+  const id = ++instanceSeq;
+  const title = "DSH #" + id;
+  const panel = facade.window.createWebviewPanel("dsh.instance", title, facade.ViewColumn.Active, {
+    enableScripts: true,
+  });
+  panel.webview.html = statusPage({ title: loc("Connecting to DeepSeek Harness…"), detail: "", lang: facade.env.language });
+  // Session API calls use the raw loopback URL, never the externalized one
+  // (same rule as the sidebar session commands).
+  const baseUrl = server.url;
+  let sessionId = null;
+  try {
+    sessionId = await createSessionFn(baseUrl, { cwd: boundCwd });
+  } catch (error) {
+    panel.dispose();
+    throw error;
+  }
+  const externalUrl = await externalize(server.authUrl || server.url);
+  const sessionValue = sessionIdFromValue(sessionId);
+  const paint = () => {
+    panel.webview.html = framePage({
+      url: externalUrl,
+      lang: facade.env.language,
+      failText: loc("Failed to load: DSH service unreachable"),
+      openBrowserLabel: loc("Open in browser"),
+      retryLabel: loc("Retry"),
+      sessionId: sessionValue,
+      theme: currentDshTheme,
+    });
+  };
+  paint();
+  panel.webview.onDidReceiveMessage(createWebviewMessageHandler({
+    openBrowser: () => {
+      // Prefer the tokened authUrl (dsh 0.1.2+ auth fence); plain URL on
+      // older servers.
+      const candidate = safeHttpUrl(server.authUrl || server.url);
+      if (candidate && candidate !== "about:blank") {
+        facade.env.openExternal(vscode.Uri.parse(candidate));
+      }
+    },
+    retry: () => paint(),
+    interaction: (message) => {
+      handleWebviewInteraction(message, panel.webview);
+    },
+    threadResult: (message) => threadAttachmentCoordinator?.handleResult(message),
+    sessionChanged: (sessionId) => handleSessionChangedFromWeb(sessionId),
+    handshakeError: (message) => {
+      const detail = message && message.error ? message.error : loc("Webview 桥版本不匹配");
+      setStatusBar("$(error) " + loc("Webview 桥版本不匹配"), detail);
+    },
+  }));
+  panel.onDidChangeViewState((event) => {
+    if (event.webviewPanel.active) lastFocusedInstanceId = id;
+  });
+  panel.onDidDispose(() => {
+    instancePanels.delete(id);
+    if (lastFocusedInstanceId === id) lastFocusedInstanceId = null;
+    // The shared child keeps serving the sidebar; nothing to stop here.
+    appendDiagnostic("[instance] " + title + " closed (session " + (sessionValue || "none") + " released)");
+  });
+  instancePanels.set(id, { panel, server });
+  lastFocusedInstanceId = id;
+}
+
+/** Best-effort URI string used in metadata-only v2 notifications. */
+function describeUri(uri) {
+  if (!uri) return null;
+  if (typeof uri.toString === 'function') {
+    try {
+      return uri.toString();
+    } catch (_) {
+      return String(uri);
+    }
+  }
+  return String(uri);
+}
+
+/** Approved attachment ids currently associated with a URI string. */
+function attachmentIdsForUri(uriString) {
+  if (!editorContext || typeof uriString !== 'string') return [];
+  const snapshot = editorContext.attachmentSnapshot ? editorContext.attachmentSnapshot() : [];
+  return snapshot
+    .filter((attachment) => attachment && attachment.document && attachment.document.uri === uriString)
+    .map((attachment) => attachment.id)
+    .filter((id) => typeof id === 'string');
+}
+
+/** True when a v2 CH1 client has completed initialize on the live bridge. */
+function hasV2Bridge() {
+  if (!versionedBridge) return false;
+  if (typeof versionedBridge.hasProtocolVersion === 'function' && versionedBridge.hasProtocolVersion(2)) return true;
+  if (typeof versionedBridge.hasV2Clients === 'function' && versionedBridge.hasV2Clients()) return true;
+  return false;
+}
+
+/**
+ * Push one v2 metadata notification through the coalescer. When no v2 client
+ * is currently connected the event is dropped immediately so no pending queue
+ * can leak across connections/workspaces.
+ */
+function pushV2Notification(method, params) {
+  if (!hasV2Bridge()) return;
+  notificationNotifier?.push(method, params);
+}
+
+/** vscode/editor/selectionChanged metadata-only notification. */
+function notifySelectionChanged(event) {
+  const editor = event && event.textEditor;
+  const document = editor && editor.document;
+  const uriString = document && describeUri(document.uri);
+  if (!uriString) return;
+  const attachmentIds = attachmentIdsForUri(uriString);
+  if (attachmentIds.length === 0) return;
+  pushV2Notification('vscode/editor/selectionChanged', {
+    uri: uriString,
+    version: document.version,
+    attachmentIds,
+  });
+}
+
+/** vscode/editor/activeEditorChanged metadata-only notification. */
+function notifyActiveEditorChanged(editor) {
+  const document = editor && editor.document;
+  const uriString = document && describeUri(document.uri);
+  if (!uriString) return;
+  if (attachmentIdsForUri(uriString).length === 0) return;
+  pushV2Notification('vscode/editor/activeEditorChanged', {
+    uri: uriString,
+  });
+}
+
+/** vscode/diagnosticsChanged metadata-only notification for approved URIs. */
+function notifyDiagnosticsChanged(event) {
+  const uris = event && event.uris;
+  if (!Array.isArray(uris)) return;
+  for (const uri of uris) {
+    const uriString = describeUri(uri);
+    if (!uriString) continue;
+    const attachmentIds = attachmentIdsForUri(uriString);
+    if (attachmentIds.length === 0) continue;
+    pushV2Notification('vscode/diagnosticsChanged', {
+      uri: uriString,
+      attachmentIds,
+    });
+  }
+}
+
+function prepareDshHome(config, context) {
+  const resolved = resolveDshHome({
+    mode: config.homeMode,
+    configuredPath: config.homePath,
+    globalStoragePath: context.globalStorageUri.fsPath,
+  });
+  activeDshHome = resolved.path;
+  const integration = installDshIntegration(
+    activeDshHome,
+    context.extensionPath || path.resolve(__dirname, '..'),
+    { profileName: config.profile }
+  );
+  if (integration.versionChanged || (Array.isArray(integration.foreignRemoved) && integration.foreignRemoved.length > 0)) {
+    // Multi-version coexistence: another extension version (installed release
+    // or a different dev build) owned the shared package directory. The sync
+    // swept its foreign files; surface that for Diagnose because a mixed
+    // byte set was the root cause of the 2026-09-04 tool-channel outage.
+    appendDiagnostic(`[integration] package directory re-owned by this extension version; swept ${integration.foreignRemoved.length} foreign file(s)`);
+  }
+  const info = {
+    ...resolved,
+    integrationNodeModulesPath: integration.nodeModulesPath,
+  };
+  activeDshHomeInfo = info;
+  embedPatchPath = writeEmbedOverlay(activeDshHome);
+  manager?.setEmbedPatchPath?.(embedPatchPath);
+  return info;
+}
+
+/**
+ * Localize a template with params. Templates are English by default and are
+ * translated through the l10n bundle (l10n/bundle.l10n.*.json) according to
+ * the VS Code display language — one source of truth, no mixed languages.
+ */
+function loc(template, params) {
+  return vscode.l10n.t(template, params || {});
+}
+
+/** Apply the D1 clean-restart mode to the module state and the ServerManager. */
+function applyCleanMode(enabled, patchPath) {
+  cleanMode = Boolean(enabled);
+  cleanPatchPath = enabled ? patchPath : null;
+  try {
+    manager?.setCleanMode?.({ enabled: cleanMode, patchPath: cleanPatchPath });
+  } catch (_) { /* non-fatal: a clean-mode mismatch only affects spawn flags */ }
+  return cleanMode;
+}
+
+/** Leave clean-restart mode; the next restart uses the normal embed overlay. */
+function clearCleanMode() {
+  return applyCleanMode(false, null);
+}
+
+/** True when a failed startup should offer the Restart-Clean entry. */
+function isCleanRestartEligible(err) {
+  const code = err && err.code;
+  return code === "HEALTH_TIMEOUT" || code === "SPAWN_EXITED_EARLY";
+}
+
+// ---------------------------------------------------------------------------
+// C1 watchdog + OutputChannel「DSH」(contract §3/§6 + D6 quad).
+// ---------------------------------------------------------------------------
+
+/**
+ * D2: read the platform-default integrated terminal profile name for the
+ * WSL detector (README compatibility promise: Diagnose warns when the
+ * default terminal is a WSL shell). Null-safe on hosts without the
+ * terminal configuration surface.
+ * @returns {string|null} Default profile name, or null.
+ */
+function readDefaultTerminalProfile() {
+  try {
+    const platformKey = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
+    const value = vscode.workspace.getConfiguration('terminal.integrated.defaultProfile').get(platformKey);
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stable identity for this VS Code window used by the C1 watchdog protocol.
+ * Prefers `vscode.env.windowId` (the real, window-lifetime-stable id VS Code
+ * provides); when the host does not expose it (older/typed API surface), falls
+ * back to a per-process id derived from process.pid + the extension-host start
+ * time — unique to this ext-host process, stable for its whole lifetime, and
+ * different after a Reload (which is exactly what a derived fallback wants:
+ * the old orphan's heartbeat path then goes stale and the watchdog reclaims it).
+ * @param {object} vscodeObj - VS Code facade.
+ * @returns {string}
+ */
+function deriveWindowId(vscodeObj) {
+  const native = vscodeObj && vscodeObj.env ? vscodeObj.env.windowId : undefined;
+  if (typeof native === 'number' && Number.isInteger(native)) return String(native);
+  const startMs = Math.floor(Date.now() - process.uptime() * 1000);
+  return `w-${process.pid}-${startMs}`;
+}
+
+/**
+ * Absolute heartbeat file path for one window. Lives under the extension's
+ * global storage so it is writable in every profile; the path is handed to the
+ * owned DSH child through DSH_VSCODE_HEARTBEAT_PATH.
+ * @param {object} context - Active ExtensionContext.
+ * @param {string} windowId - ownerWindowId.
+ * @returns {string}
+ */
+function heartbeatPathFor(context, windowId) {
+  return path.join(context.globalStorageUri.fsPath, 'heartbeat', `dsh-${windowId}.json`);
+}
+
+/**
+ * Best-effort process start timestamp (owner side). Cross-process comparable
+ * with the DSH host's `osProcessStartMs` (mirrored in
+ * runtime-integration/dsh-vscode-integration/lib/index.js):
+ *  - POSIX: /proc/<pid>/stat field 22 (`starttime` ticks, same boot base for
+ *    both sides → directly comparable);
+ *  - win32: PowerShell Get-Process StartTime → epoch milliseconds (same method
+ *    on both sides).
+ * Returns null when unavailable (the watchdog then degrades to conservative
+ * "wait" — it never exits on an unknown start time).
+ * @param {number} pid
+ * @returns {number|null}
+ */
+function osProcessStartMs(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === 'win32') {
+      const command = '[int64]((Get-Process -Id ' + pid
+        + ' -ErrorAction Stop).StartTime.ToUniversalTime() - [datetime]\'1970-01-01 00:00:00Z\').TotalMilliseconds';
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
+        encoding: 'utf8',
+        timeout: 5000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const ms = Number(String(out).trim());
+      return Number.isFinite(ms) ? Math.round(ms) : null;
+    }
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // comm (field 2) may contain spaces/parentheses — parse after the last ')'.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/);
+    const starttime = Number(fields[19]); // field 22 → index 22 - 3
+    return Number.isFinite(starttime) ? starttime : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Write one heartbeat payload (best-effort; a failed write never throws). */
+function writeHeartbeat() {
+  if (!heartbeatFilePath || !ownerWindowId) return;
+  if (ownerStartTs === null) {
+    const startFn = injectedDependencies.extensionHostStartMs || osProcessStartMs;
+    try {
+      ownerStartTs = startFn(process.pid);
+    } catch {
+      ownerStartTs = null;
+    }
+  }
+  try {
+    fs.mkdirSync(path.dirname(heartbeatFilePath), { recursive: true });
+    const payload = JSON.stringify({
+      ownerPid: process.pid,
+      windowId: ownerWindowId,
+      ownerStartTs,
+      at: Date.now(),
+    });
+    fs.writeFileSync(heartbeatFilePath, payload, 'utf8');
+  } catch {
+    // heartbeat is best-effort bookkeeping; a read-only global storage never
+    // breaks the extension — the DSH child then sees an absent/expired file
+    // and the dual-condition watchdog keeps it conservative (ppid still alive).
+  }
+}
+
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+/** Start the 10s heartbeat writer. Safe to call repeatedly (restarts it). */
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(writeHeartbeat, HEARTBEAT_WRITE_MS);
+  if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+  writeHeartbeat(); // write immediately so the DSH child sees a fresh file from t0
+}
+
+/**
+ * Last link of the §3 degradation chain: append one diagnostic line to the
+ * `DSH` OutputChannel. Null-safe — the channel may be absent in tests or on a
+ * host without the API, and diagnostics must never throw.
+ *
+ * F-h: variadic with real serialization. A bare (line) signature silently
+ * dropped every extra argument — status codes, Error objects, response
+ * payloads — which repeatedly slowed down live debugging (gate-session F-h).
+ * Errors render their stack; objects render as JSON; strings join with a
+ * single space.
+ * @param {...unknown} parts
+ */
+function appendDiagnostic(...parts) {
+  try {
+    if (outputChannel && typeof outputChannel.appendLine === 'function') {
+      const line = parts.map((part) => {
+        if (typeof part === 'string') return part;
+        if (part instanceof Error) return part.stack || `${part.name}: ${part.message}`;
+        if (part === undefined) return 'undefined';
+        try { return JSON.stringify(part); } catch { return String(part); }
+      }).join(' ');
+      outputChannel.appendLine(line);
+    }
+  } catch {
+    // never break the extension on a diagnostic sink
+  }
+}
+
+/**
+ * C1 activation scan (runs early, before L0). Reads the instance registry and
+ * tree-kills entries whose owner extension-host pid is dead (owner-marked
+ * orphan sweep); living owners and legacy entries are never touched. Reuses
+ * the cleanupOrphans tree-kill via ServerManager.sweepDeadOwnerEntries.
+ * @returns {Promise<void>}
+ */
+async function sweepOrphansBeforeL0() {
+  const sweep = injectedDependencies.sweepDeadOwnerEntries
+    || ((file, options) => ServerManager.sweepDeadOwnerEntries(file, options));
+  const swept = await sweep(hostContext.registryFilePath(), {
+    terminate: killProcessTree,
+    currentVscodePid: process.pid,
+  });
+  if (Array.isArray(swept) && swept.length > 0) {
+    appendDiagnostic(loc(
+      "Orphan sweep: terminated {count} DSH process(es) from dead VS Code windows ({pids})",
+      {
+        count: String(swept.length),
+        pids: swept.map((entry) => entry.pid).join(', '),
+      }
+    ));
+    console.warn(`dsh-vs-sidebar: orphan sweep terminated ${swept.length} DSH process(es) from dead VS Code windows.`);
+  }
+}
+
+/**
+ * Map a VS Code active color theme kind to the DSH theme marker (`dark` or
+ * `light`). Dark and HighContrast resolve to `dark`, Light and
+ * HighContrastLight to `light`; unknown kinds resolve to undefined so no
+ * `dsh_theme` URL parameter is emitted.
+ *
+ * @param {{kind?: number}|undefined} theme - `vscode.window.activeColorTheme`.
+ * @returns {'dark'|'light'|undefined}
+ */
+function themeFromColorThemeKind(theme) {
+  const kind = theme && theme.kind;
+  if (kind === undefined || kind === null) return undefined;
+  if (kind === vscode?.ColorThemeKind?.Dark || kind === 2) return 'dark';
+  if (kind === vscode?.ColorThemeKind?.HighContrast || kind === 3) return 'dark';
+  if (kind === vscode?.ColorThemeKind?.Light || kind === 1) return 'light';
+  if (kind === vscode?.ColorThemeKind?.HighContrastLight || kind === 4) return 'light';
+  return undefined;
+}
+
+/**
+ * The directory the DSH server should treat as its workspace root.
+ * Defaults to the current VS Code workspace: in multi-root setups the
+ * workspace of the active editor wins, otherwise the first folder.
+ * Returns null when no workspace is open — the spawned process then
+ * inherits the extension host's cwd (no forced fallback to a home dir).
+ */
+/**
+ * In remote scenarios (WSL / Remote-SSH) the server runs on the remote side
+ * while the webview renders on the local client; asExternalUri sets up VS
+ * Code port forwarding and returns the client-reachable URI.
+ */
+async function externalize(url) {
+  try {
+    const uri = await vscode.env.asExternalUri(vscode.Uri.parse(url));
+    return uri.toString(true);
+  } catch (_) {
+    return url; // local scenario or forwarding unavailable: keep the raw loopback URL
+  }
+}
+
+function setStatusBar(text, tooltip) {
+  if (!statusBar) {
+    // The indicator is normally created by the L1 statusbar-basic feature.
+    // When that feature is disabled or failed, L0 still surfaces its state
+    // through a fallback item so the $(error) lifeline always has a seat.
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  }
+  // A1/U1: the indicator is a button, not a label — clicking toggles the
+  // DSH sidebar; the tooltip lists the other lifeline commands.
+  statusBar.command = 'dsh.focusSidebar';
+  statusBar.text = text;
+  statusBar.tooltip = (tooltip || text)
+    + "\n\n" + loc("Click to open the DSH sidebar")
+    + "\n" + loc("More: Restart / Stop / Diagnose DSH Server, New DSH Instance (Ctrl+Alt+N)");
+  statusBar.show();
+}
+
+/** Keep the latest page so re-opening the sidebar does not start DSH again. */
+function render(page) {
+  lastSidebarPage = page;
+  if (currentView) {
+    currentView.webview.html = page;
+  }
+}
+
+/**
+ * Render the DSH iframe for the current external URL, carrying the active
+ * session id when one was created or selected. Used after session navigation
+ * so the embedded DSH web UI reloads against the requested session.
+ */
+function renderFrame(context) {
+  if (!currentExternalUrl) return;
+  render(framePage({
+    url: currentExternalUrl,
+    lang: vscode.env.language,
+    failText: loc("Failed to load: DSH service unreachable"),
+    openBrowserLabel: loc("Open in browser"),
+    retryLabel: loc("Retry"),
+    sessionId: currentSessionId,
+    theme: currentDshTheme,
+  }));
+}
+
+/**
+ * Stop the manager-owned child, if any, so a reused external instance is
+ * NEVER killed — mirroring the exact rule the
+ * `dsh.stopServer` command and the close policy rely on. Safe no-op when
+ * there is nothing owned.
+ * @returns {Promise<boolean>} true when an owned server was stopped.
+ */
+async function stopOwnedServer() {
+  if (!manager || !manager.hasOwnedChild()) return false;
+  await manager.stop();
+  return true;
+}
+
+/**
+ * Append one operation to the single lifecycle queue. Every caller re-reads
+ * workspace/config state inside its operation, so rapid changes are latest-wins.
+ * The queue stays usable after a failed operation while the caller still sees
+ * the original rejection.
+ */
+/**
+ * Main flow: make sure a DSH web server exists, then show it in the sidebar.
+ * Must be called from LifecycleQueue.enqueue(); the cwd the server ends up bound to
+ * is recorded in boundCwd.
+ *
+ * Null-safe: when no WebviewView has been resolved yet (e.g. activated via
+ * onStartupFinished), the server is still ensured; render() simply has nothing
+ * to paint and the view — resolved later — schedules another ensure to show it.
+ */
+/**
+ * Bind the sidebar to one ready RunningServer handle: record it, optionally
+ * auto-bind an owned instance to the current workspace session, externalize
+ * its URL for the webview and update the status bar / iframe.
+ */
+async function bindServer(context, server, cwd) {
+  currentServer = server;
+  boundCwd = cwd;
+  // dsh 0.1.2+: embed the tokened authUrl so the iframe passes the auth
+  // fence; older servers have no authUrl and externalize their plain URL.
+  const url = await externalize(server.authUrl || server.url);
+  currentExternalUrl = url;
+  const mode = loc(server.owned ? "managed" : "reused");
+  // A6/U9: when the port-conflict fallback moved the server off the
+  // configured port, the tooltip says which port is actually in use.
+  const configuredPort = hostContext.config().port;
+  let bindTooltip = loc("DSH server: {url}", { url: server.url })
+    + (cwd ? " | " + loc("workspace: {cwd}", { cwd }) : "");
+  if (Number.isInteger(configuredPort) && server.port !== configuredPort) {
+    bindTooltip += " | " + loc("actual port {actual} (configured {configured})", {
+      actual: String(server.port),
+      configured: String(configuredPort),
+    });
+  }
+  setStatusBar(
+      "$(radio-tower) " + loc("DSH: {port} ({mode})", { port: String(server.port), mode }),
+      bindTooltip
+  );
+
+  let sessionId = null;
+  if (cwd) {
+    // SM-2: bind through the DSH workspace registry. This works for both
+    // owned and reused servers and never stops an owned child on workspace
+    // switches; consent is requested before creating a workspace on reused
+    // instances.
+    sessionId = await workspaceBinding.resolve(server, cwd);
+    currentSessionId = sessionId ? sessionIdFromValue(sessionId) : null;
+    if (showBindingError()) return;
+  } else {
+    currentSessionId = null;
+  }
+  renderFrame(context);
+}
+
+/** Modern DSH handles workspace and session selection inside the embedded page. */
+function showBindingError() {
+  const state = workspaceBinding.state();
+  if (state.state !== BINDING_STATES.ERROR) return false;
+  if (/^DSH session API unavailable: HTTP (404|405)$/.test(state.error)) {
+    appendDiagnostic('[workspace] Legacy workspace API unavailable; using the DSH web workspace UI');
+    return false;
+  }
+  render(statusPage({
+    title: loc("DSH workspace binding failed"),
+    detail: state.error || loc("Unknown workspace binding error"),
+    showRetry: true,
+    retryLabel: loc("Retry"),
+    lang: vscode.env.language,
+  }));
+  return true;
+}
+
+async function connectNow(context) {
+  if (lifecycle.stopped) return;
+  if (runtimeAbort.signal.aborted) runtimeAbort = new AbortController();
+  const signal = runtimeAbort.signal;
+  connecting = true;
+  try {
+    // The Restart-Clean entry only applies to the next failed startup.
+    pendingCleanRestart = false;
+
+    const cfg = hostContext.config();
+    prepareDshHome(cfg, context);
+    if (typeof manager.setExtraArgs === 'function') {
+      try {
+        manager.setExtraArgs(cfg.extraArgs);
+      } catch (argsError) {
+        appendDiagnostic(`[config] invalid dsh.extraArgs ignored: ${argsError.message}`);
+        manager.setExtraArgs([]);
+      }
+    }
+    const cwd = hostContext.workspaceCwd();
+    setStatusBar("$(radio-tower) " + loc("DSH: connecting…"));
+    render(statusPage({ title: loc("Connecting to DeepSeek Harness…"), detail: "", lang: vscode.env.language }));
+
+    let server = null;
+    if (cfg.autoStart) {
+      render(statusPage({
+        title: loc("Connecting to DeepSeek Harness…"),
+        detail: loc("Resolving official DSH runtime…"),
+        lang: vscode.env.language,
+      }));
+      const launchMethod = normalizeLaunchMethod(cfg.launchMethod);
+      const hasExplicitRuntimeConfig = Boolean(cfg.localPackageRoot || cfg.localNodePath || cfg.executablePath);
+      const canInstall = !cfg.runtimeManifestUrl && !hasExplicitRuntimeConfig
+        && (launchMethod === 'managed' || (launchMethod === 'auto' && cfg.launchCommand === 'dsh'));
+      const runtimeOptions = {
+        storageRoot: runtimeStorageRoot,
+        platform: process.platform,
+        arch: process.arch,
+        manifestUrl: cfg.runtimeManifestUrl,
+        version: cfg.runtimeVersion,
+        dshHome: activeDshHome,
+        packageRoot: cfg.localPackageRoot,
+        nodePath: cfg.localNodePath,
+        executablePath: cfg.executablePath,
+        signal,
+      };
+      let resolvedRuntime;
+      try {
+        if (launchMethod === 'command') {
+          resolvedRuntime = await resolveCommandRuntime({
+            command: cfg.launchCommand,
+            dshHome: activeDshHome,
+            profileName: cfg.profile,
+          });
+          if (!resolvedRuntime) {
+            const error = new Error(`dsh.launch.method is "command" but "${cfg.launchCommand}" was not found on PATH`);
+            error.code = 'RUNTIME_NOT_INSTALLED';
+            throw error;
+          }
+        } else {
+          try {
+            resolvedRuntime = await ensureRuntime(runtimeOptions);
+          } catch (managedError) {
+            const fallbackEligible = launchMethod === 'auto'
+              && !hasExplicitRuntimeConfig
+              && managedError
+              && (managedError.code === 'RUNTIME_NOT_INSTALLED' || managedError.code === 'RUNTIME_NODE_MISSING');
+            if (!fallbackEligible) throw managedError;
+            resolvedRuntime = await resolveCommandRuntime({
+              command: cfg.launchCommand,
+              dshHome: activeDshHome,
+              profileName: cfg.profile,
+            });
+            if (!resolvedRuntime) throw managedError;
+            console.warn(
+              'dsh-vs-sidebar: managed runtime not found; falling back to the dsh command from PATH:',
+              managedError && managedError.message ? managedError.message : managedError
+            );
+          }
+        }
+      } catch (runtimeError) {
+        signal.throwIfAborted();
+        const missing = canInstall && runtimeError?.code === 'RUNTIME_NOT_INSTALLED';
+        let installError;
+        if (missing) {
+          try {
+            const resolveInstalled = injectedDependencies.resolveNpmRuntime || resolveNpmRuntime;
+            resolvedRuntime = await resolveInstalled(runtimeOptions);
+          } catch (error) {
+            installError = error;
+          }
+        }
+        if (!resolvedRuntime) {
+          server = await findRunningDsh(cfg.host, cfg.port, signal);
+          signal.throwIfAborted();
+          if (server) {
+            manager.setResolvedRuntime(null);
+            console.warn('dsh-vs-sidebar: configured runtime unavailable; reusing running DSH instance:', runtimeError.message);
+          } else if (missing) {
+            try {
+              if (installError) throw installError;
+              setStatusBar("$(sync~spin) " + loc("Installing official DSH…"));
+              render(statusPage({
+                title: loc("Installing official DSH…"),
+                detail: loc("DSH and its Node.js runtime are being installed in VS Code’s extension storage."),
+                lang: vscode.env.language,
+              }));
+              const install = injectedDependencies.installNpmRuntime || installNpmRuntime;
+              resolvedRuntime = await install(runtimeOptions);
+            } catch (error) {
+              throw new ServerError(STARTUP_ERRORS.RUNTIME_INSTALL_FAILED.template, {
+                reason: error.message,
+              }, 'RUNTIME_INSTALL_FAILED');
+            }
+          } else {
+            throw runtimeError;
+          }
+        }
+      }
+      signal.throwIfAborted();
+      if (server === null) {
+        resolvedRuntime = bindRuntimeHome(resolvedRuntime, activeDshHome, cfg.profile);
+        manager.setResolvedRuntime(resolvedRuntime);
+      }
+    }
+
+    if (server === null) {
+      server = await manager.ensureServer({
+        host: cfg.host,
+        port: cfg.port,
+        autoStart: cfg.autoStart,
+        cwd,
+        registryFile: hostContext.registryFilePath(),
+      });
+    }
+    signal.throwIfAborted();
+    await bindServer(context, server, cwd);
+    if (!signal.aborted) automaticStartBlocked = false;
+  } catch (err) {
+    automaticStartBlocked = true;
+    currentServer = null;
+    boundCwd = null;
+    if (signal.aborted || lifecycle.stopped) return;
+    setStatusBar("$(error) " + loc("DSH: unavailable"));
+    const cfg = hostContext.config();
+    const url = "http://" + cfg.host + ":" + cfg.port;
+    currentExternalUrl = safeHttpUrl(url) === "about:blank" ? null : await externalize(url);
+    const cleanEligible = isCleanRestartEligible(err);
+    pendingCleanRestart = cleanEligible;
+    appendDiagnostic(`[startup] ${renderStartupError(err, loc)}`);
+    try {
+      render(statusPage({
+        title: loc("DeepSeek Harness unavailable"),
+        detail: renderStartupError(err, loc),
+        url,
+        showOpenBrowser: Boolean(currentExternalUrl),
+        showRetry: isRetryableStartupError(err),
+        openBrowserLabel: loc("Open in browser"),
+        retryLabel: cleanEligible ? loc("Restart-Clean") : loc("Retry"),
+        lang: vscode.env.language,
+      }));
+    } catch (_) { /* never throw out of connect() */ }
+  } finally {
+    connecting = false;
+  }
+}
+
+async function findRunningDsh(host, port, signal) {
+  if (typeof manager.adoptRunningDsh !== 'function') return null;
+  const configured = await manager.adoptRunningDsh(host, port).catch(() => null);
+  if (configured) return configured;
+  try {
+    const ports = await discoverRunningDshWebPorts({ platform: process.platform });
+    for (const discoveredPort of ports.slice(0, 50)) {
+      if (signal.aborted) break;
+      if (discoveredPort === port) continue;
+      const server = await manager.adoptRunningDsh(host, discoveredPort);
+      if (server) return server;
+    }
+  } catch {
+    // Process discovery is best effort.
+  }
+  return null;
+}
+
+/** Passive events share one attempt and respect a previous failure or Stop. */
+function scheduleConnect(context) {
+  return lifecycle.enqueueCoalesced("connect", async () => {
+    if (automaticStartBlocked || currentServer) return;
+    await connectNow(context);
+  });
+}
+
+/** Re-connect: stops only servers this extension spawned, never a reused one. */
+async function reconnectNow(context) {
+  const cfg = hostContext.config();
+  // Validate before stopping a working instance. ensureServer performs the
+  // authoritative validation; these checks preserve it on invalid settings.
+  if (cfg.host !== DEFAULT_HOST || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
+    await manager.ensureServer({
+      host: cfg.host,
+      port: cfg.port,
+      autoStart: false,
+      cwd: hostContext.workspaceCwd(),
+      registryFile: hostContext.registryFilePath(),
+    });
+    return;
+  }
+  await stopOwnedServer();
+  currentServer = null;
+  currentExternalUrl = null;
+  currentSessionId = null;
+  await connectNow(context);
+}
+
+/** D1 clean restart: write the clean overlay, enter clean mode and restart. */
+async function restartCleanNow(context) {
+  if (currentServer && currentServer.owned !== true && !manager.hasOwnedChild()) {
+    vscode.window.showInformationMessage(loc("The running DSH server is reused and cannot be restarted by this extension"));
+    return false;
+  }
+  pendingCleanRestart = false;
+  const cfg = hostContext.config();
+  let overlayPath;
+  try {
+    overlayPath = writeCleanOverlay(activeDshHome, cfg.profile || "web");
+  } catch (err) {
+    vscode.window.showErrorMessage(loc("Clean restart failed: {message}", {
+      message: err && err.message ? err.message : String(err),
+    }));
+    return false;
+  }
+  applyCleanMode(true, overlayPath);
+  // Clean-mode status page banner with the Restart-normal entry (existing
+  // status-page message protocol: the Retry button is reused).
+  render(statusPage({
+    title: loc("DeepSeek Harness (clean mode)"),
+    detail: loc("Non-core DSH plugins are disabled until Restart-normal."),
+    showRetry: true,
+    retryLabel: loc("Restart-normal"),
+    lang: vscode.env.language,
+  }));
+  await reconnectNow(context);
+  return true;
+}
+
+/** Restart-normal: reuses the normal restart path and clears the clean flag. */
+async function restartNormalNow(context) {
+  if (currentServer && currentServer.owned !== true && !manager.hasOwnedChild()) {
+    vscode.window.showInformationMessage(loc("The running DSH server is reused and cannot be restarted by this extension"));
+    return false;
+  }
+  clearCleanMode();
+  await reconnectNow(context);
+  return true;
+}
+
+/**
+ * True when two cwd values denote the same root. Null-safe: both null means
+ * "no workspace" on both sides; samePath handles Windows case/trailing-slash
+ * differences.
+ */
+/**
+ * Re-bind the sidebar to the current workspace root. Called whenever the
+ * workspace changed — folders added/removed, or the active editor moved to
+ * another folder in a multi-root workspace — so the embedded DSH instance
+ * always matches the workspace the user is looking at.
+ *
+ * Stops a server this extension spawned for the OLD root (reused instances
+ * are never touched), resets the view to a "connecting" state and re-runs
+ * the whole probe/reuse/spawn flow for the new cwd. No-ops when the root did
+ * not effectively change.
+ */
+async function rebindToWorkspace(context) {
+  if (automaticStartBlocked && !currentServer) return;
+  const cwd = hostContext.workspaceCwd();
+  if (hostContext.sameRoot(cwd, boundCwd)) return; // no effective workspace change
+
+  // Approved editor attachments are workspace-scoped; a root change must
+  // never leak the previous workspace's content into the new DSH instance.
+  editorContext?.clearAttachments();
+  boundCwd = cwd;
+  render(statusPage({
+    title: loc("Connecting to DeepSeek Harness…"),
+    detail: loc("Workspace changed — rebinding to the new workspace…"),
+    lang: vscode.env.language,
+  }));
+
+  // Recovery path: if there is no server handle at all, or the owned child
+  // process no longer exists, fall back to the full connect/ensure flow.
+  if (!currentServer || (currentServer.owned && !manager.hasOwnedChild())) {
+    currentServer = null;
+    currentExternalUrl = null;
+    currentSessionId = null;
+    await connectNow(context);
+    return;
+  }
+
+  // Workspace switch must not kill the DSH child: rebind the existing server
+  // to the new workspace through the workspace registry.
+  const sessionId = await workspaceBinding.resolve(currentServer, cwd);
+  currentSessionId = sessionId ? sessionIdFromValue(sessionId) : null;
+  if (showBindingError()) return;
+  renderFrame(context);
+}
+
+/**
+ * Queue a workspace-driven rebind. Chained so rapid workspace switches are
+ * processed one after another instead of racing each other.
+ */
+function scheduleRebind(context) {
+  return lifecycle.enqueueCoalesced("workspace rebind", () => rebindToWorkspace(context), { followUp: true });
+}
+
+/**
+ * React to a `dsh.*` configuration change (host / port / autoStart /
+ * closePolicy / runtime manifest and version).
+ *
+ * All reactions are funneled through one LifecycleQueue so burst setting
+ * changes coalesce: a config change arriving during
+ * an in-flight restart is queued behind it, never spawning parallel servers,
+ * and the queued reconcile re-reads the LATEST config when it runs — so the
+ * final state always matches the current settings.
+ *
+ * The decision of whether to restart is delegated to the pure, self-tested
+ * `reconcileConfigChange()` in serverManager.js. A closePolicy-only change
+ * does NOT restart (it only affects the dispose handler). Runtime manifest /
+ * version changes restart an owned autoStart server so the new provisioning
+ * inputs take effect; they never touch a reused external instance.
+ */
+function scheduleConfigReconcile(context) {
+  return lifecycle.enqueueCoalesced("config reconcile", async () => {
+    const prev = lastConfig || hostContext.config();
+    const next = hostContext.config();
+    // Record the incoming snapshot so the next reconcile sees the latest value.
+    lastConfig = next;
+
+    const decision = reconcileConfigChange(
+      prev,
+      next,
+      Boolean(currentServer),
+      Boolean(manager && manager.hasOwnedChild())
+    );
+
+    const runtimeChanged = next.autoStart && (
+      String(prev.runtimeManifestUrl || '') !== String(next.runtimeManifestUrl || '')
+      || String(prev.runtimeVersion || '') !== String(next.runtimeVersion || '')
+      || String(prev.localPackageRoot || '') !== String(next.localPackageRoot || '')
+      || String(prev.localNodePath || '') !== String(next.localNodePath || '')
+      || String(prev.executablePath || '') !== String(next.executablePath || '')
+      || String(prev.launchMethod || '') !== String(next.launchMethod || '')
+      || String(prev.launchCommand || '') !== String(next.launchCommand || '')
+      || JSON.stringify(prev.extraArgs || []) !== JSON.stringify(next.extraArgs || [])
+      || String(prev.homeMode || '') !== String(next.homeMode || '')
+      || String(prev.homePath || '') !== String(next.homePath || '')
+      || String(prev.profile || '') !== String(next.profile || '')
+    );
+
+    if (decision.shouldReconnect || runtimeChanged) {
+      await reconnectNow(context);
+    }
+  }, { followUp: true });
+}
+
+/**
+ * Ensure the dsh CLI is findable when VS Code was launched with a trimmed
+ * PATH:
+ *  - Windows: launched from the Start menu/Explorer, the npm global bin dir
+ *    (%APPDATA%\npm, where dsh.cmd lives) may be missing from PATH.
+ *  - macOS: launched from Finder/Dock, the launchd PATH (/usr/bin:/bin:
+ *    /usr/sbin:/sbin) lacks the npm global bin (~/.npm-global/bin,
+ *    /usr/local/bin, /opt/homebrew/bin).
+ *  - Linux: desktop-launched sessions often lack the user npm prefix
+ *    (~/.local/bin, ~/.npm-global/bin).
+ * Only directories that actually exist are appended (POSIX), so a terminal
+ * launch with a full PATH is never polluted.
+ */
+
+/**
+ * R25 feature catalog — the single registration source for every feature.
+ * Layer L0 is the lifeline (never configurable, executed first, zero
+ * dependency on L1/L2 output); L1 features default to enabled and can be
+ * turned off through `dsh.features.<id>`. The catalog is exported so
+ * test/contracts.test.js can assert bidirectional agreement with
+ * contributes.configuration.
+ * @type {Array<{id: string, label: string, layer: 'L0'|'L1'|'L2', defaultEnabled: boolean, core: boolean, setup: (deps: object) => Promise<unknown>|unknown}>}
+ */
+const FEATURE_CATALOG = [
+  { id: 'core-server', label: 'DSH server core', layer: 'L0', defaultEnabled: true, core: true, setup: setupCoreServer },
+  { id: 'core-sidebar', label: 'DSH sidebar core', layer: 'L0', defaultEnabled: true, core: true, setup: setupCoreSidebar },
+  { id: 'clipboard-bridge', label: 'Clipboard bridge', layer: 'L1', defaultEnabled: true, core: false, setup: setupClipboardBridge },
+  { id: 'thread-attachment', label: 'Add to DSH thread', layer: 'L1', defaultEnabled: true, core: false, setup: setupThreadAttachment },
+  { id: 'editor-links', label: 'Editor links (Read…)', layer: 'L1', defaultEnabled: true, core: false, setup: setupEditorLinks },
+  { id: 'statusbar-basic', label: 'Status bar indicator', layer: 'L1', defaultEnabled: true, core: false, setup: setupStatusbarBasic },
+  { id: 'theme-follow', label: 'Theme follow (dark/light)', layer: 'L1', defaultEnabled: true, core: false, setup: setupThemeFollow },
+  { id: 'mcp-consume', label: 'MCP servers', layer: 'L2', defaultEnabled: false, core: false, setup: setupMcpConsume },
+  { id: 'call-export', label: 'Call extension exports (vscode/extensions/callExport)', layer: 'L2', defaultEnabled: false, core: false, setup: setupCallExport },
+];
+
+function normalizeServersValue(value) {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === 'object') {
+    return Object.entries(value).map(([name, record]) => ({ name, ...(record || {}) }));
+  }
+  return [];
+}
+
+/**
+ * Read MCP server sources in merge order: user settings -> workspace settings
+ * -> workspace-folder settings -> `.vscode/mcp.json`. VS Code's inspect()
+ * exposes the user/workspace/folder scopes; remote is folded into the
+ * user/workspace scopes by the host (recorded as a scope-resolution
+ * deviation in the final report).
+ */
+function readMcpSources(vscode, fsApi = fs) {
+  const sources = [];
+  const config = vscode.workspace.getConfiguration('mcp');
+  const inspected = typeof config.inspect === 'function' ? config.inspect('servers') : null;
+  if (inspected) {
+    if (inspected.globalValue !== undefined && inspected.globalValue !== null) {
+      sources.push({ source: 'user', servers: normalizeServersValue(inspected.globalValue) });
+    }
+    if (inspected.remoteValue !== undefined && inspected.remoteValue !== null) {
+        sources.push({ source: 'remote', servers: normalizeServersValue(inspected.remoteValue) });
+      }
+      if (inspected.workspaceValue !== undefined && inspected.workspaceValue !== null) {
+      sources.push({ source: 'workspace', servers: normalizeServersValue(inspected.workspaceValue) });
+    }
+    if (inspected.workspaceFolderValue !== undefined && inspected.workspaceFolderValue !== null) {
+      sources.push({ source: 'workspace-folder', servers: normalizeServersValue(inspected.workspaceFolderValue) });
+    }
+  } else {
+    const value = config.get('servers');
+    if (value !== undefined && value !== null) {
+      sources.push({ source: 'settings', servers: normalizeServersValue(value) });
+    }
+  }
+  const folders = vscode.workspace.workspaceFolders;
+  if (Array.isArray(folders)) {
+    for (const folder of folders) {
+      try {
+        const filePath = path.join(folder.uri.fsPath, '.vscode', 'mcp.json');
+        if (!fsApi.existsSync(filePath)) continue;
+        const parsed = JSON.parse(fsApi.readFileSync(filePath, 'utf8'));
+        if (parsed && parsed.servers !== undefined) {
+          sources.push({ source: '.vscode/mcp.json', servers: normalizeServersValue(parsed.servers) });
+        }
+      } catch {
+        // an unreadable/malformed mcp.json is diagnosed by the manager later
+      }
+    }
+  }
+  return sources;
+}
+
+/**
+ * R25: L0 core-server. ServerManager startup/health/restart/stop lifecycle,
+ * dsh.restartServer / dsh.stopServer commands and closePolicy/deactivate
+ * tree-kill paths. Publishes the ServerManager handle and the shared bridge
+ * env bag into services for L1/L2 consumers. Never reads anything an L1/L2
+ * feature produced (its own setup failures degrade to a recorded failure).
+ */
+async function setupCoreServer({ context, services }) {
+  lifecycle = new LifecycleQueue();
+  automaticStartBlocked = false;
+  lastSidebarPage = null;
+  workspaceBinding = (injectedDependencies.createWorkspaceBinding || createWorkspaceBinding)({
+    vscode,
+    baseUrlProvider: () => currentServer && currentServer.url,
+    fetchImpl: dshApiFetch,
+  });
+  notificationSubscriptions = [];
+  notificationNotifier = null;
+  try {
+    runtimeAbort?.abort?.();
+  } catch {
+    // ignore stale controller abort errors during repeated activation
+  }
+  runtimeAbort = new AbortController();
+  runtimeStorageRoot = path.join(context.globalStorageUri.fsPath, 'runtime');
+  const initialConfig = hostContext.config();
+  const initialSharedHome = resolveDshHome({
+    mode: HOME_MODES.SHARED,
+    configuredPath: initialConfig.homePath,
+    globalStoragePath: context.globalStorageUri.fsPath,
+  }).path;
+  const migration = await migrateLegacyHomeMode({
+    vscode,
+    context,
+    sharedHome: initialSharedHome,
+    isolatedHome: path.join(context.globalStorageUri.fsPath, '.dsh'),
+  });
+  if (migration.changed) {
+    vscode.window.showWarningMessage(loc(
+      'DSH kept your existing isolated DSH home to protect its modules and sessions. Set dsh.home.mode to shared when you are ready to use the official shared DSH home.'
+    ));
+  }
+  ensureRuntime = injectedDependencies.ensureRuntime
+    || injectedDependencies.ensureManagedRuntime
+    || ((options) => options.manifestUrl
+      ? ensureManagedRuntime(options)
+      : resolveLocalDshRuntime(options));
+  // Process-discovery seam: tests inject a no-op so the fail-closed contract
+  // is asserted without racing a real `ps`/`powershell` scan of this machine.
+  discoverRunningDshWebPorts = injectedDependencies.discoverDshWebPorts
+    || ((options) => defaultDiscoverDshWebPorts(options));
+  try {
+    prepareDshHome(hostContext.config(), context);
+  } catch (err) {
+    console.error('dsh-vs-sidebar: could not write embed overlay; starting without --patch:', err);
+    embedPatchPath = null;
+  }
+  services.bridgeEnv = {};
+  const createServerManager = injectedDependencies.createServerManager
+    || ((options) => new ServerManager(options));
+  manager = createServerManager({
+    spawnEnv: services.bridgeEnv, // live shared bag: L0 publishes it, L1/L2 bridge features merge into it
+    embedPatchPath,
+    // 2026-09-04 incident follow-up: before every owned spawn, make sure the
+    // target profile disables server module HMR (older runtimes break every
+    // in-flight tool call during a module reload; upstream fixed the default
+    // in 0.1.2-alpha.1 — fd814589fb). Idempotent, best-effort in ServerManager.
+    runtimeProfileGuard: (runtime) => ensureHmrDisabled({
+      dshHome: runtime.dshHome,
+      profileName: runtime.profileName,
+      dshVersion: runtime.dshVersion,
+    }),
+    // 2026-09-04 incident follow-up #2: a plugin-manager operation can leave
+    // orphan entries in dsh.profile.bundles; resolveBundleDir kills the boot
+    // on the first orphan (exit 1 before any probe). Strip them pre-spawn
+    // with a one-time manifest backup, mirroring the HMR guard contract.
+    profileBundleGuard: (runtime) => ensureResolvableBundles({
+      dshHome: runtime.dshHome,
+      profileName: runtime.profileName,
+      executablePath: runtime.executablePath,
+    }),
+    onStatus: (s) => {
+      if (s.state === "lost") {
+        automaticStartBlocked = true;
+        currentServer = null;
+        currentExternalUrl = null;
+        currentSessionId = null;
+        boundCwd = null;
+        // Post-ready health watchdog detected the service stopped answering
+        // (killed from outside, sleep/resume, port hijack). Surface it so the
+        // sidebar does not silently show a dead iframe; the user can Retry.
+        setStatusBar("$(plug) " + loc("DSH: connection lost"));
+        appendDiagnostic(`[watchdog] ${s.message ? loc(s.message, s.params) : 'DSH service lost'}`);
+        render(statusPage({
+          title: loc("DeepSeek Harness connection lost"),
+          detail: loc("The DSH service stopped answering. Restart it with Retry."),
+          showRetry: true,
+          retryLabel: loc("Retry"),
+          lang: vscode.env.language,
+        }));
+        return;
+      }
+      if (s.state === "selfheal") {
+        // Successful patch-drop self-heal: transparent for the user, kept
+        // for Diagnose and appended to the OutputChannel.
+        selfHealCount += 1;
+        appendDiagnostic(`[selfheal] ${s.message ? loc(s.message, s.params) : 'DSH self-healed'}`);
+        return;
+      }
+
+      // Surface each lifecycle stage inside the sidebar so the user can see
+      // whether we reused an instance or started a new one (multi-instance
+      // transparency).
+      const stage = {
+        probing: loc("Probing DSH service…"),
+        reusing: loc("Reusing a running instance…"),
+        starting: loc("Starting dsh web…"),
+      }[s.state];
+      if (stage) {
+        try {
+          const detail = stage + (s.message ? " — " + loc(s.message, s.params) : "");
+          render(statusPage({ title: loc("Connecting to DeepSeek Harness…"), detail, lang: vscode.env.language }));
+        } catch (_) { /* non-fatal */ }
+      }
+      if (s.state === "error") {
+        automaticStartBlocked = true;
+        setStatusBar("$(error) " + (s.message ? loc(s.message, s.params) : loc("DSH: unavailable")));
+        currentServer = null;
+        currentExternalUrl = null;
+        currentSessionId = null;
+        boundCwd = null;
+        pendingCleanRestart = false;
+        appendDiagnostic(`[server] ${s.message ? loc(s.message, s.params) : loc("DSH: unavailable")}`);
+        try {
+          render(statusPage({
+            title: loc("DeepSeek Harness unavailable"),
+            detail: s.message ? loc(s.message, s.params) : "",
+            showRetry: true,
+            retryLabel: loc("Retry"),
+            lang: vscode.env.language,
+          }));
+        } catch (_) { /* non-fatal */ }
+      } else if (s.state === "stopped") {
+        // Command-visible result of dsh.stopServer (and of a close-policy
+        // stop): update the status bar and, when the view is still open,
+        // show a stopped page with a Retry action.
+        setStatusBar("$(circle-slash) " + loc("DSH: stopped"));
+        render(statusPage({
+          title: loc("DeepSeek Harness stopped"),
+          detail: "",
+          showRetry: true,
+          retryLabel: loc("Retry"),
+          lang: vscode.env.language,
+        }));
+      } else if (s.state === "ready") {
+        const mode = loc(s.server && s.server.owned ? "managed" : "reused");
+        const readyPort = s.server ? s.server.port : null;
+        const cfgPort = hostContext.config().port;
+        const readyTooltip = Number.isInteger(cfgPort) && Number.isInteger(readyPort) && readyPort !== cfgPort
+          ? loc("DSH server ready") + " | " + loc("actual port {actual} (configured {configured})", {
+            actual: String(readyPort),
+            configured: String(cfgPort),
+          })
+          : loc("DSH server ready");
+        setStatusBar("$(radio-tower) " + loc("DSH: {port} ({mode})", { port: String(readyPort === null ? "?" : readyPort), mode }), readyTooltip);
+      }
+    },
+  });
+  services.manager = manager;
+  // C1 watchdog: hand the owned DSH child the keys it needs — the heartbeat
+  // path, this window's identity, and the D6 switch-off when closePolicy is
+  // `never` — so the DSH-host check loop keeps this window's server alive and
+  // knows how to reclaim an orphan without touching other windows.
+  if (ownerWindowId && heartbeatFilePath) {
+    const watchdogEnv = {
+      [WATCHDOG_ENV.WINDOW_ID]: ownerWindowId,
+      [WATCHDOG_ENV.HEARTBEAT_PATH]: heartbeatFilePath,
+    };
+    if (hostContext.config().closePolicy === CLOSE_POLICIES.NEVER) {
+      watchdogEnv[WATCHDOG_ENV.WATCHDOG] = 'off';
+    }
+    services.manager?.setSpawnEnv?.(watchdogEnv);
+  }
+  // Stamp this window's owner identity so every ready registry entry carries
+  // vscodePid + windowId (the activation scan tree-kills only dead owners).
+  services.manager?.setOwnerIdentity?.({ vscodePid: process.pid, windowId: ownerWindowId });
+  // Prune dead registry entries (best effort). NEVER kills live instances —
+  // they may belong to another VS Code window with its own workspace.
+  try {
+    ServerManager.cleanupStaleRegistry(hostContext.registryFilePath());
+  } catch (_) { /* best effort */ }
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => scheduleRebind(context)),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      notifyActiveEditorChanged(editor);
+      scheduleRebind(context);
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      // A2/U2: injection-class settings only take effect after the DSH
+      // service restarts — surface that with an explicit Restart prompt
+      // instead of silently keeping the old behavior.
+      if (RESTART_PROMPT_SETTINGS.some((key) => e.affectsConfiguration(key))) {
+        scheduleRestartPrompt(context);
+        return;
+      }
+      if (
+        e.affectsConfiguration("dsh.host") ||
+        e.affectsConfiguration("dsh.port") ||
+        e.affectsConfiguration("dsh.autoStart") ||
+        e.affectsConfiguration("dsh.closePolicy") ||
+        e.affectsConfiguration("dsh.runtime.manifestUrl") ||
+        e.affectsConfiguration("dsh.runtime.version") ||
+        e.affectsConfiguration("dsh.local.packageRoot") ||
+        e.affectsConfiguration("dsh.local.nodePath") ||
+        e.affectsConfiguration("dsh.executablePath") ||
+        e.affectsConfiguration("dsh.launch.method") ||
+        e.affectsConfiguration("dsh.launch.command") ||
+        e.affectsConfiguration("dsh.extraArgs")
+        || e.affectsConfiguration("dsh.home.mode")
+        || e.affectsConfiguration("dsh.home.path")
+        || e.affectsConfiguration("dsh.profile")
+      ) {
+        scheduleConfigReconcile(context);
+      }
+    })
+  );
+  return () => {
+    // deactivate: workspace binding is disposed last (reverse of setup order).
+    workspaceBinding?.dispose?.();
+    workspaceBinding = null;
+  };
+}
+
+/**
+ * A2/U2: settings that only apply to a freshly started DSH service (the
+ * bridge consent gates negotiated at initialization). Changing any of them triggers a debounced
+ * "Restart now?" prompt; confirming runs dsh.restartServer.
+ */
+const RESTART_PROMPT_SETTINGS = Object.freeze([
+  'dsh.bridge.terminal',
+  'dsh.bridge.editorRead',
+  'dsh.bridge.ui',
+]);
+
+/**
+ * Debounced prompt so a settings-editor burst (toggling several keys at
+ * once) coalesces into one question. Confirming restarts the DSH service
+ * through the normal command (which politely declines for reused external
+ * instances).
+ */
+function scheduleRestartPrompt(context) {
+  if (restartPromptTimer) return;
+  restartPromptTimer = setTimeout(() => {
+    restartPromptTimer = null;
+    const restartLabel = loc("Restart now");
+    vscode.window.showInformationMessage(
+      loc("The changed DSH settings take effect after the DSH service restarts. Restart now?"),
+      restartLabel
+    ).then((choice) => {
+      if (choice === restartLabel) {
+        vscode.commands.executeCommand("dsh.restartServer").catch(() => {});
+      }
+    });
+  }, 300);
+  if (restartPromptTimer && typeof restartPromptTimer.unref === 'function') restartPromptTimer.unref();
+}
+
+/**
+ * R25: L0 core-sidebar. WebviewViewProvider registration (VIEW_ID is a
+ * persistent contract), webviewHtml/webviewMessages, status/error pages,
+ * versioned bridge + CH1 notifier, and the
+ * dsh.focusSidebar/newSession/switchSession/openInBrowser/capabilities/
+ * diagnose/cleanupOrphans commands (commands themselves register in
+ * registerFeatureCommands to keep the legacy physical order).
+ */
+async function setupCoreSidebar({ context, services }) {
+  interactionHandlers = [];
+  editorContext = createEditorContext({
+    vscode,
+    onChange: (payload) => {
+      // versionedBridge is assigned later in activation; command-triggered
+      // changes always arrive after it exists. A missing bridge is a no-op.
+      try {
+        versionedBridge?.notify('vscode/contextChanged', payload);
+      } catch (_) { /* notification is advisory; requests stay authoritative */ }
+    },
+  });
+  services.editorContext = editorContext;
+  mcpConsentGate = createConsentGate({
+    globalState: context.globalState || { get: () => [], update: () => {} },
+    vscode,
+    loc,
+  });
+  // L0 lifeline hardening (plan §1 component isolation): the MCP aggregator
+  // is an L2 support; a facade that cannot host it (e.g. no showInputBox)
+  // must degrade to null instead of killing the sidebar. v3 mcp/* handlers
+  // resolve the manager lazily and report VSCODE_MCP_UNAVAILABLE when null.
+  mcpManager = null;
+  if (injectedDependencies.mcpManager) {
+    mcpManager = injectedDependencies.mcpManager;
+  } else {
+    try {
+      mcpManager = createMcpManager({
+        vscode,
+        env: process.env,
+        getSources: () => readMcpSources(vscode),
+        consentGate: mcpConsentGate,
+        spawn,
+        logger: (line) => appendDiagnostic(line),
+        // C3 zero-typing: same-name env keys resolve from the extension host
+        // secret storage before any prompt (facade-less tests pass undefined).
+        secretStorage: (context && context.secrets) || null,
+      });
+    } catch (error) {
+      appendDiagnostic(`mcp-consume support degraded: ${error && error.message ? error.message : String(error)}`);
+    }
+  }
+  services.mcpManager = mcpManager;
+  services.mcpConsentGate = mcpConsentGate;
+  callExportJournalInstance = injectedDependencies.callExportJournal
+    || callExportJournal.createCallExportJournal({
+      storageDirProvider: () => context.globalStorageUri || null,
+    });
+  services.callExportJournal = callExportJournalInstance;
+  const extensionBridgeHandlers = injectedDependencies.extensionBridgeHandlers === undefined
+    ? createExtensionBridgeHandlers({ vscode })
+    : injectedDependencies.extensionBridgeHandlers;
+  const versionedBridgeStarter = injectedDependencies.startVersionedBridge
+    || (async (options) => new VersionedBridgeServer(options).start());
+  const v3Handlers = injectedDependencies.v3Handlers === undefined
+    ? createV3Handlers({
+      vscode,
+      getFlag: (key) => vscode.workspace.getConfiguration("dsh").get(key, false),
+      appendOutputLine: appendDiagnostic,
+      getMcpManager: () => mcpManager,
+      callExportJournal: callExportJournalInstance,
+    })
+    : injectedDependencies.v3Handlers;
+  versionedBridge = await versionedBridgeStarter({
+    handlers: injectedDependencies.vscodeBridgeHandlers === undefined
+      ? { ...editorContext.handlers, ...extensionBridgeHandlers, ...v3Handlers }
+      : injectedDependencies.vscodeBridgeHandlers,
+    workspace: createBridgeWorkspaceIdentity(vscode, context),
+    serverVersion: require('../package.json').version,
+  });
+  if (versionedBridge.env) {
+    Object.assign(services.bridgeEnv, versionedBridge.env);
+  }
+  services.manager?.setSpawnEnv?.(versionedBridge.env || {});
+  notificationNotifier = createNotifier({
+    send: (method, params) => {
+      versionedBridge?.notify?.(method, params);
+    },
+  });
+  context.subscriptions.push({
+    dispose() {
+      for (const disposable of notificationSubscriptions) {
+        disposable?.dispose?.();
+      }
+      notificationSubscriptions = [];
+      notificationNotifier?.dispose();
+      notificationNotifier = null;
+      versionedBridge?.close().catch(() => {});
+    },
+  });
+  const provider = {
+    resolveWebviewView(view) {
+      // VS Code shows "Error restoring view: <id>" whenever this function
+      // throws or rejects, so it must never propagate an exception.
+      try {
+        currentView = view;
+        view.webview.options = { enableScripts: true };
+        // Synchronous first paint: the webview always has content, even if
+        // the async connect below fails later.
+        view.webview.html = lastSidebarPage || statusPage({ title: loc("Connecting to DeepSeek Harness…"), detail: "", lang: vscode.env.language });
+        // NOTE: onDidReceiveMessage lives on the Webview, not the WebviewView.
+        const messages = view.webview.onDidReceiveMessage(createWebviewMessageHandler({
+          openBrowser: () => {
+            // The status page also renders after a failed connect; in that
+            // state currentServer is null but currentExternalUrl points at
+            // the configured endpoint, so keep this handler usable there.
+            const candidate = currentExternalUrl && safeHttpUrl(currentExternalUrl);
+            if (candidate && candidate !== "about:blank") {
+              vscode.env.openExternal(vscode.Uri.parse(candidate));
+            }
+          },
+          retry: () => {
+            if (currentView !== view || connecting) return;
+            void lifecycle.enqueueCoalesced("retry connection", async () => {
+              if (currentView !== view) return;
+              if (pendingCleanRestart) return restartCleanNow(context);
+              if (cleanMode && manager?.isCleanMode?.()) return restartNormalNow(context);
+              await connectNow(context);
+            });
+          },
+          interaction: (message) => {
+            // Route to the feature-registered interaction handlers
+            // (clipboard-bridge, editor-links); a disabled feature simply
+            // has no handler and its messages are ignored.
+            handleWebviewInteraction(message, view.webview);
+          },
+          threadResult: (message) => threadAttachmentCoordinator?.handleResult(message),
+          sessionChanged: (sessionId) => handleSessionChangedFromWeb(sessionId),
+          handshakeError: (message) => {
+            const detail = message && message.error ? message.error : loc("Webview 桥版本不匹配");
+            setStatusBar("$(error) " + loc("Webview 桥版本不匹配"), detail);
+          },
+        }));
+        view.onDidDispose(() => {
+          messages?.dispose?.();
+          if (currentView !== view) return;
+          currentView = null;
+          void lifecycle.enqueueCoalesced("view-close policy", async () => {
+            if (currentView) return; // view re-resolved: never stop under the reopened view
+            if (!shouldStopOnViewClose(hostContext.config().closePolicy)) return;
+            if (await stopOwnedServer()) {
+              currentServer = null;
+              currentExternalUrl = null;
+              boundCwd = null;
+            }
+          });
+        });
+        void scheduleConnect(context);
+      } catch (err) {
+        console.error("dsh-vs-sidebar: resolveWebviewView failed:", err);
+      }
+    },
+  };
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(VIEW_ID, provider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    })
+  );
+  context.subscriptions.push(
+    vscode.extensions.onDidChange(() => {
+      // Provider install/enable/disable changes refresh the bridge and the
+      // DSH capability registry. The bridge is assigned above; a missing
+      // bridge is a no-op because the notification is advisory.
+      try {
+        versionedBridge?.notify('vscode/providerStatesChanged', {
+          providers: detectProviderStates({ vscode }),
+        });
+      } catch (_) { /* notification is advisory; requests stay authoritative */ }
+    }),
+  );
+
+  // CH1 v2 metadata notifications: selection and diagnostics are advisory and
+  // only relevant for URIs that already have approved attachments. Disposables
+  // are kept out of context.subscriptions only to preserve the existing public
+  // subscription count; the feature teardown always cleans them up.
+  notificationSubscriptions = [
+    vscode.window.onDidChangeTextEditorSelection?.(notifySelectionChanged),
+    vscode.languages?.onDidChangeDiagnostics?.(notifyDiagnosticsChanged),
+  ].filter(Boolean);
+  return async () => {
+    for (const disposable of notificationSubscriptions) {
+      disposable?.dispose?.();
+    }
+    notificationSubscriptions = [];
+    notificationNotifier?.dispose();
+    notificationNotifier = null;
+    await versionedBridge?.close().catch(() => {});
+    versionedBridge = null;
+    editorContext = null;
+  };
+}
+
+/**
+ * R25: L1 clipboard-bridge (dsh.features.clipboard-bridge). Embedded copy/
+ * paste patching: the iframe clipboard path handled by the interaction bridge
+ * (clipboard/writeText) is registered only when this feature is enabled.
+ */
+async function setupClipboardBridge() {
+  const handler = async (message, webview) => {
+    const request = parseInteractionRequest(message);
+    if (!request || (request.method !== 'clipboard/writeText' && request.method !== 'clipboard/readText')) return false;
+    return handleInteractionRequest({ vscode, webview, message });
+  };
+  interactionHandlers.push(handler);
+  return () => {
+    interactionHandlers = interactionHandlers.filter((h) => h !== handler);
+  };
+}
+
+/**
+ * R25: L1 thread-attachment (dsh.features.thread-attachment). The owning-
+ * window request/ack coordinator backing dsh.addActiveFile/addActiveSelection/
+ * addSelectionToThread/addFileToThread/addProblems (command registration is
+ * gated in registerFeatureCommands).
+ */
+async function setupThreadAttachment({ context }) {
+  threadAttachmentCoordinator = new ThreadAttachmentCoordinator();
+  context.subscriptions.push({ dispose() { threadAttachmentCoordinator?.dispose(); } });
+  return () => {
+    threadAttachmentCoordinator?.dispose();
+    threadAttachmentCoordinator = null;
+  };
+}
+
+/**
+ * R25: L1 editor-links (dsh.features.editor-links). textDocumentBridge
+ * (Read… opens in this window) plus draft-link handling: link/open and
+ * attachment/open interaction methods through editorContext.openAttachment.
+ * Publishes its bridge env into the shared bag so the L0 ServerManager spawns
+ * its child with the token (the child is only spawned later by connectNow).
+ */
+async function setupEditorLinks({ context, services }) {
+  const bridgeStarter = injectedDependencies.startTextDocumentBridge || startTextDocumentBridge;
+  textDocumentBridge = await bridgeStarter({
+    openTextDocument: async (absolutePath) => {
+      if (typeof absolutePath !== "string" || !path.isAbsolute(absolutePath)) {
+        throw new Error("Text document bridge requires an absolute path");
+      }
+      if (vscode.workspace.isTrusted === false) {
+        throw new Error("Text document bridge requires a trusted workspace");
+      }
+      // Shared DSH homes intentionally expose older sessions whose cwd may be
+      // outside the folder currently open in this VS Code window. The bridge
+      // is loopback-only and authenticated with a per-process bearer token
+      // known only to this extension-owned DSH child, so retain the absolute
+      // path and workspace-trust gates without rejecting shared-session files.
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.file(absolutePath));
+      await vscode.window.showTextDocument(document, { preview: false, preserveFocus: false });
+    },
+  });
+  context.subscriptions.push({
+    dispose() {
+      textDocumentBridge?.close().catch(() => {});
+    },
+  });
+  if (textDocumentBridge.env) {
+    Object.assign(services.bridgeEnv, textDocumentBridge.env);
+  }
+  services.manager?.setSpawnEnv?.(textDocumentBridge.env || {});
+  const handler = async (message, webview) => {
+    const request = parseInteractionRequest(message);
+    if (!request || request.method === 'clipboard/writeText') return false;
+    return handleInteractionRequest({
+      vscode,
+      webview,
+      message,
+      openAttachment: (attachmentId) => services.editorContext?.openAttachment(attachmentId),
+      // E-CLEANUP: surface a notice when a paste read fails and the
+      // dsh.bridge.ui gate is on; silent otherwise (same gate as v3 UI).
+      onReadError: (error) => {
+        if (!getFlag('bridge.ui')) return undefined;
+        const detail = error && error.message ? error.message : String(error);
+        return vscode.window.showWarningMessage(loc('DSH: clipboard read failed: {message}', { message: detail }));
+      },
+    });
+  };
+  interactionHandlers.push(handler);
+  return async () => {
+    interactionHandlers = interactionHandlers.filter((h) => h !== handler);
+    await textDocumentBridge?.close().catch(() => {});
+    textDocumentBridge = null;
+  };
+}
+
+/**
+ * R25/R12: L1 theme-follow (dsh.features.theme-follow). Follows the VS Code
+ * active color theme: the initial theme is stamped on the iframe URL via
+ * `dsh_theme`, and every onDidChangeActiveColorTheme event is pushed through
+ * the existing webview message channel (`dshThemeChanged`) so the shell can
+ * forward it to the DSH iframe without reloading. When the API is unavailable
+ * (test/legacy hosts) the setup degrades to a no-op subscription so the
+ * feature lifecycle still participates in context.subscriptions.
+ */
+async function setupThemeFollow({ context }) {
+  const initialTheme = themeFromColorThemeKind(vscode.window.activeColorTheme);
+  if (initialTheme) {
+    currentDshTheme = initialTheme;
+  }
+  let themeListener = null;
+  if (typeof vscode.window.onDidChangeActiveColorTheme === 'function') {
+    themeListener = vscode.window.onDidChangeActiveColorTheme((theme) => {
+      const nextTheme = themeFromColorThemeKind(theme);
+      if (!nextTheme) return;
+      currentDshTheme = nextTheme;
+      try {
+        currentView?.webview?.postMessage?.({ type: DSH_THEME_CHANGED, theme: nextTheme });
+      } catch (_) { /* theme notification is advisory */ }
+    });
+  }
+  const subscription = { dispose() { themeListener?.dispose?.(); } };
+  context.subscriptions.push(subscription);
+  return () => {
+    themeListener?.dispose?.();
+    currentDshTheme = null;
+  };
+}
+
+/**
+ * S2b-3: L2 mcp-consume (dsh.features.mcp-consume). The aggregator is created
+ * in L0 without side effects; this setup only marks the feature healthy and
+ * lets registerFeatureCommands add dsh.mcp.refresh / dsh.mcp.forgetConsent.
+ */
+async function setupMcpConsume() {
+  return () => {};
+}
+
+function setupCallExport({ context, services }) {
+  callExportJournalInstance = injectedDependencies.callExportJournal
+    || callExportJournal.createCallExportJournal({
+      storageDirProvider: () => context.globalStorageUri || null,
+    });
+  services.callExportJournal = callExportJournalInstance;
+}
+
+/**
+ * R25: L1 statusbar-basic (dsh.features.statusbar-basic). The status bar
+ * indicator item is created here and eagerly, so setStatusBar() merely
+ * updates it; when the feature is off/failed, setStatusBar falls back to a
+ * bare L0 item (the $(error) lifeline survives).
+ */
+async function setupStatusbarBasic() {
+  if (typeof vscode.window.createStatusBarItem === 'function') {
+    statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+    statusBar.command = 'dsh.focusSidebar'; // A1/U1: clickable from the first paint on
+  }
+  return () => {
+    try {
+      statusBar?.dispose?.();
+    } catch (_) {
+      // status bar disposal is best-effort during extension shutdown
+    }
+    statusBar = null;
+  };
+}
+
+/**
+ * Route one webview interaction message to the feature-registered interaction
+ * handlers. Each handler inspects the message and returns true when it took
+ * the request; unknown messages stay ignored (same as the pre-R25 router,
+ * where handleInteractionRequest returned false for unmatched methods).
+ */
+async function handleWebviewInteraction(message, webview) {
+  for (const handler of interactionHandlers) {
+    try {
+      if (await handler(message, webview)) return;
+    } catch (error) {
+      console.error('dsh-vs-sidebar: Webview interaction bridge failed:', error);
+    }
+  }
+}
+
+/**
+ * Register the dsh.* command surface.
+ *
+ * The registration ORDER below is a frozen legacy contract:
+ * test/extension.test.js asserts `[...commands.keys()]` deep-equals the
+ * pre-R25 single-push physical order (openInBrowser → restart/stop → add* →
+ * newSession…cleanupOrphans). The R25 layer model executes each feature's
+ * setup contiguously and cannot reproduce that interleave, so commands stay
+ * in this one orchestrator block, gated per owning feature by its setup
+ * status — a disabled/failed feature simply skips its commands.
+ *
+ * @param {object} context - ExtensionContext.
+ * @param {Set<string>} featureOk - ids whose setup reported status 'ok'.
+ */
+function registerFeatureCommands(context, featureOk) {
+  /** Run one user-triggered editor attachment and surface its outcome. */
+  function runEditorAttachment(attach, successTemplate) {
+    try {
+      const attachment = attach();
+      vscode.window.showInformationMessage(loc(successTemplate, { kind: attachment.kind }));
+    } catch (err) {
+      vscode.window.showErrorMessage(loc("Editor context attach failed: {message}", {
+        message: err && err.message ? err.message : String(err),
+      }));
+    }
+  }
+
+  const registered = [];
+
+  if (featureOk.has('core-sidebar')) {
+    registered.push(
+    vscode.commands.registerCommand("dsh.openInBrowser", async () => {
+      return lifecycle.enqueueCoalesced("open in browser", async () => {
+        if (!currentServer) await connectNow(context);
+        if (!currentServer) {
+          vscode.window.showErrorMessage(loc("DSH: unavailable"));
+          return;
+        }
+        if (currentExternalUrl) {
+          await vscode.env.openExternal(vscode.Uri.parse(currentExternalUrl));
+        }
+      });
+    }),
+    );
+  }
+
+  if (featureOk.has('core-server')) {
+    registered.push(
+    vscode.commands.registerCommand("dsh.restartServer", () => lifecycle.enqueueCoalesced("restart server", async () => {
+      if (currentServer && currentServer.owned !== true && !manager.hasOwnedChild()) {
+        vscode.window.showInformationMessage(loc("The running DSH server is reused and cannot be restarted by this extension"));
+        return;
+      }
+      clearCleanMode(); // Restart-normal clears any clean-restart flag
+      await reconnectNow(context);
+    })),
+    vscode.commands.registerCommand("dsh.stopServer", () => {
+      const interrupted = connecting;
+      automaticStartBlocked = true;
+      if (interrupted) {
+        runtimeAbort.abort();
+        manager.cancelPending();
+      }
+      return lifecycle.enqueueCoalesced("stop server", async () => {
+        if (!manager.hasOwnedChild() && !interrupted) {
+          vscode.window.showInformationMessage(loc("No DSH server is owned by this extension"));
+          return;
+        }
+        await manager.stop();
+        currentServer = null;
+        currentExternalUrl = null;
+        currentSessionId = null;
+        boundCwd = null;
+        vscode.window.showInformationMessage(loc("DSH server stopped"));
+      });
+    }),
+    );
+  }
+
+  if (featureOk.has('thread-attachment')) {
+  // 0.6 command shell: this batch wires only dsh.addFileToThread through the
+  // router gate. Existing commands stay direct until the later migration batch.
+  const commandShell = createCommandShell({
+    router: {
+      get(capabilityId) {
+        return capabilityId === 'dsh.addFileToThread' ? { id: 'dsh.addFileToThread' } : NullAdapter;
+      },
+    },
+  });
+    registered.push(
+    vscode.commands.registerCommand("dsh.addActiveFile", () => {
+      runEditorAttachment(() => editorContext.attachActiveFile(), "Editor context attached ({kind})");
+    }),
+    vscode.commands.registerCommand("dsh.addActiveSelection", () => {
+      runEditorAttachment(() => editorContext.attachActiveSelection(), "Editor context attached ({kind})");
+    }),
+    vscode.commands.registerCommand("dsh.addSelectionToThread", async () => {
+      try {
+        const attachment = editorContext.attachActiveSelection();
+        // R16: thread attachments route to the most recently focused DSH
+        // surface; only a missing instance target reveals the sidebar.
+        let targetWebview = focusedComposerWebview();
+        if (targetWebview === null) {
+          await vscode.commands.executeCommand("workbench.view.extension." + CONTAINER_ID);
+          await vscode.commands.executeCommand(VIEW_ID + ".focus");
+          const view = await waitForResolvedView();
+          if (!view) throw new Error(loc("DSH sidebar is unavailable"));
+          targetWebview = view.webview;
+        }
+        if (!currentServer) await scheduleConnect(context);
+        if (!currentServer) throw new Error(loc("DSH: unavailable"));
+        const text = formatSelectionAttachment(attachment, attachment.document.uri);
+        await threadAttachmentCoordinator.request(targetWebview, text);
+        vscode.window.showInformationMessage(loc("Selection added to the DSH conversation"));
+      } catch (err) {
+        vscode.window.showErrorMessage(loc("Add to DSH conversation failed: {message}", {
+          message: err && err.message ? err.message : String(err),
+        }));
+      }
+    }),
+    commandShell.register(
+      vscode,
+      "dsh.addFileToThread",
+      "dsh.addFileToThread",
+      createAddFileToThreadCommand({
+        vscode,
+        editorContext,
+        coordinator: threadAttachmentCoordinator,
+        formatFileAttachment,
+        waitForResolvedView,
+        ensureConnected: async () => {
+          if (!currentServer) await scheduleConnect(context);
+          return Boolean(currentServer);
+        },
+        loc,
+      })
+    ),
+    vscode.commands.registerCommand("dsh.addFolderToThread", createAddFolderToThreadCommand({
+      vscode,
+      editorContext,
+      coordinator: threadAttachmentCoordinator,
+      formatFolderAttachment,
+      waitForResolvedView,
+      ensureConnected: async () => {
+        if (!currentServer) await scheduleConnect(context);
+        return Boolean(currentServer);
+      },
+      loc,
+    })),
+    vscode.commands.registerCommand("dsh.addProblems", () => {
+      runEditorAttachment(() => editorContext.attachProblems(), "Editor context attached ({kind})");
+    }),
+    );
+  }
+
+  if (featureOk.has('core-sidebar')) {
+    registered.push(
+    vscode.commands.registerCommand("dsh.newSession", () => lifecycle.enqueue("new session", async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        if (!currentServer) await connectNow(context);
+        if (!currentServer) {
+          vscode.window.showErrorMessage(loc("Session command failed: {message}", {
+            message: loc("DSH: unavailable"),
+          }));
+          return;
+        }
+        // Session API calls must use the raw loopback URL, never the
+        // externalized (port-forwarded) client URL.
+        const baseUrl = currentServer.url;
+        const items = await listSessions(baseUrl, { signal: controller.signal, fetchImpl: dshApiFetch });
+        const reused = reuseBlankSession(items, boundCwd);
+        const sessionId = reused || await createSession(baseUrl, {
+          cwd: boundCwd,
+          signal: controller.signal,
+          fetchImpl: dshApiFetch,
+        });
+        currentSessionId = sessionIdFromValue(sessionId);
+        // B2: an explicit New Session must move the cached binding too,
+        // otherwise @dsh prompts keep targeting the previous session.
+        workspaceBinding?.setActiveSession?.(sessionId);
+        renderFrame(context);
+        // A4/U5: a successful session switch must also reveal the sidebar —
+        // it may still be collapsed, and the toast alone hides the result.
+        vscode.commands.executeCommand("dsh.focusSidebar").catch(() => {});
+        vscode.window.showInformationMessage(loc("Session created: {sessionId}", { sessionId }));
+      } catch (err) {
+        vscode.window.showErrorMessage(loc("Session command failed: {message}", {
+          message: err && err.message ? err.message : String(err),
+        }));
+      } finally {
+        clearTimeout(timer);
+      }
+    })),
+    vscode.commands.registerCommand("dsh.switchSession", () => lifecycle.enqueue("switch session", async () => {
+      try {
+        if (!currentServer) await connectNow(context);
+        if (!currentServer) {
+          vscode.window.showErrorMessage(loc("Session command failed: {message}", {
+            message: loc("DSH: unavailable"),
+          }));
+          return;
+        }
+        const baseUrl = currentServer.url;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        let items;
+        try {
+          items = await listSessions(baseUrl, { signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+        const rows = rootSessionItems(items);
+        if (rows.length === 0) {
+          vscode.window.showInformationMessage(loc("No sessions available"));
+          return;
+        }
+        const selected = await showSessionQuickPick(vscode, rows, {
+          placeholder: loc("Switch Session"),
+        });
+        if (selected && selected.sessionId) {
+          currentSessionId = sessionIdFromValue(selected.sessionId);
+          workspaceBinding?.setActiveSession?.(selected.sessionId);
+          renderFrame(context);
+          vscode.commands.executeCommand("dsh.focusSidebar").catch(() => {});
+          vscode.window.showInformationMessage(loc("Session switched: {sessionId}", {
+            sessionId: selected.sessionId,
+          }));
+        }
+      } catch (err) {
+        vscode.window.showErrorMessage(loc("Session command failed: {message}", {
+          message: err && err.message ? err.message : String(err),
+        }));
+      }
+    })),
+    vscode.commands.registerCommand("dsh.focusSidebar", async () => {
+      await vscode.commands.executeCommand("workbench.view.extension." + CONTAINER_ID);
+      await vscode.commands.executeCommand(VIEW_ID + ".focus");
+    }),
+    vscode.commands.registerCommand("dsh.capabilities", async () => {
+      // The capability center itself is rendered by the DSH web UI in the
+      // sidebar; this command only reveals the sidebar and points the user
+      // at it. No fake UI is rendered from the extension host.
+      await vscode.commands.executeCommand("workbench.view.extension." + CONTAINER_ID);
+      await vscode.commands.executeCommand(VIEW_ID + ".focus");
+      vscode.window.showInformationMessage(loc("Open the Capabilities center in the DSH sidebar"));
+    }),
+    vscode.commands.registerCommand("dsh.diagnose", async () => {
+      try {
+        const snapshot = diagnosticSnapshot({
+          vscode,
+          config: hostContext.config(),
+          server: currentServer,
+          bridge: versionedBridge,
+          home: activeDshHomeInfo,
+          binding: workspaceBinding && workspaceBinding.state() || null,
+        });
+        snapshot.featureFailures = featureFailures.slice();
+        const hostCapabilities = deriveVscodeCapabilities(vscode.version);
+        const hostVersion = typeof vscode.version === 'string' && vscode.version.length > 0
+          ? vscode.version
+          : 'unknown';
+        const resolvedRuntime = currentServer && typeof currentServer.resolvedRuntime === 'object' ? currentServer.resolvedRuntime : null;
+        const compatFlags = deriveFeatureFlags(resolvedRuntime ? resolvedRuntime.dshVersion : null);
+        const runtimeIssues = deriveRuntimeIssues(resolvedRuntime ? resolvedRuntime.dshVersion : null);
+        // D2: sectioned report (service/bridge/compat/plugins/alerts) with
+        // humanized startup-error text + suggested actions and a WSL
+        // default-terminal detector. The toast keeps only the one-line
+        // summary; the full JSON stays in the DSH OutputChannel.
+        const report = buildDiagnoseReport({
+          snapshot,
+          hostVersion,
+          hostCapabilities,
+          compat: {
+            dshVersion: compatFlags.known && resolvedRuntime && resolvedRuntime.dshVersion ? resolvedRuntime.dshVersion : 'unknown',
+            patchOverlay: compatFlags.patchOverlay,
+            themeParam: compatFlags.themeParam,
+            toolsV3: compatFlags.toolsV3,
+          },
+          runtimeIssues,
+          featureFailures: featureFailures.slice(),
+          selfHealCount,
+          defaultTerminalProfile: readDefaultTerminalProfile(),
+          platform: process.platform,
+          loc,
+        });
+        appendDiagnostic('[diagnose] ' + JSON.stringify(report.json, null, 2));
+        vscode.window.showInformationMessage(loc('DSH diagnose: {summary}', { summary: report.summary }));
+        // Fire-and-forget picker: hosts (and test fakes) without picker
+        // events must never hang the command.
+        void showDiagnoseQuickPick(vscode, report, { loc }).then((picked) => {
+          const action = picked && picked.action;
+          if (!action || typeof action.command !== 'string') return;
+          const args = Array.isArray(action.args) ? action.args : [];
+          vscode.commands.executeCommand(action.command, ...args).catch(() => {});
+        }).catch(() => {});
+      } catch (err) {
+        vscode.window.showErrorMessage(loc("DSH diagnose failed: {message}", {
+          message: err && err.message ? err.message : String(err),
+        }));
+      }
+    }),
+    vscode.commands.registerCommand("dsh.cleanupOrphans", createCleanupOrphansCommand({
+      vscode,
+      registryFilePath: () => hostContext.registryFilePath(),
+      listAliveEntries: (file) => ServerManager.aliveRegistryEntries(file),
+      probeEntry: (host, port) => manager.probeWithRetry(host, port, { attempts: 2, delayMs: 300 }),
+      terminate: (pid) => killProcessTree(pid),
+      removeEntries: (file, pids) => ServerManager.removeRegistryEntries(file, pids),
+      ownedPid: () => manager.currentChildPid(),
+      loc,
+    }))
+    );
+  }
+
+  if (featureOk.has('core-server')) {
+    registered.push(
+    vscode.commands.registerCommand("dsh.restartClean", () => lifecycle.enqueueCoalesced("restart clean", async () => {
+      if (currentServer && currentServer.owned !== true && !manager.hasOwnedChild()) {
+        vscode.window.showInformationMessage(loc("The running DSH server is reused and cannot be restarted by this extension"));
+        return;
+      }
+      await restartCleanNow(context);
+    }))
+    );
+  }
+
+  if (featureOk.has('mcp-consume') && mcpManager) {
+    registered.push(
+      vscode.commands.registerCommand("dsh.mcp.refresh", () => {
+        mcpManager.refresh();
+        vscode.window.showInformationMessage(loc("MCP servers refreshed"));
+      })
+    );
+    registered.push(
+      vscode.commands.registerCommand("dsh.mcp.forgetConsent", async () => {
+        // A3/U4: pick from the remembered consents instead of hand-typing
+        // the server name — a typed name that did not match a stored one
+        // made forget() a silent no-op, so re-invoking the tool never
+        // re-asked for consent (the acceptance-found bug).
+        const consented = mcpConsentGate ? mcpConsentGate.list() : [];
+        if (consented.length === 0) {
+          vscode.window.showInformationMessage(loc("No remembered MCP server consent"));
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          consented.map((name) => ({ label: name, name })),
+          { placeHolder: loc("MCP server name to forget") }
+        );
+        if (picked && picked.name) {
+          mcpConsentGate?.forget(picked.name);
+          mcpManager.refresh();
+          vscode.window.showInformationMessage(loc("MCP server consent forgotten: {name}", { name: picked.name }));
+        }
+      })
+    );
+  }
+
+  context.subscriptions.push(...registered);
+}
+
+async function activateWithDependencies(context, dependencies = {}) {
+  vscode = createVscodeFacade(dependencies.vscode || require("vscode"));
+  hostContext = createWorkspaceContext(vscode, context);
+  injectedDependencies = dependencies || {};
+
+  // C1 watchdog + OutputChannel「DSH」state. Reset on every activation so a
+  // re-activation (tests / Reload in-process) never leaks a stale heartbeat
+  // timer, owner identity or channel.
+  stopHeartbeat();
+  ownerWindowId = null;
+  heartbeatFilePath = null;
+  ownerStartTs = null;
+  outputChannel = null;
+  outputChannel = typeof vscode.window.createOutputChannel === 'function'
+    ? vscode.window.createOutputChannel('DSH')
+    : null;
+  if (outputChannel) context.subscriptions.push(outputChannel); // §3 degradation chain last link
+  ownerWindowId = deriveWindowId(vscode);
+  heartbeatFilePath = heartbeatPathFor(context, ownerWindowId);
+  startHeartbeat();
+
+  // C1 activation scan (early, before L0): sweep registry entries left by
+  // dead owner Windows. Never kills a live owner's child; a sweep failure
+  // must never block activation.
+  try {
+    await sweepOrphansBeforeL0();
+  } catch (err) {
+    console.error('dsh-vs-sidebar: owner-marked orphan sweep failed:', err && err.message ? err.message : err);
+  }
+
+  const services = {};
+  services.vscode = vscode;
+  featureFailures = [];
+  selfHealCount = 0;
+  cleanMode = false;
+  cleanPatchPath = null;
+  pendingCleanRestart = false;
+
+  registry = null;
+  try {
+    registry = createFeatureRegistry({
+      getFeatureSetting: (id) => {
+        try {
+          return vscode.workspace.getConfiguration('dsh').get('features.' + id);
+        } catch (_) {
+          return undefined; // an inert workspace config falls back to defaultEnabled
+        }
+      },
+      onFeatureFailure: (record) => {
+        const label = (FEATURE_CATALOG.find((feature) => feature.id === record.id) || {}).label || record.id;
+        vscode.window.showWarningMessage(loc("Feature {label} failed: {error}", {
+          label,
+          error: record.error,
+        }));
+        appendDiagnostic(`[feature] ${loc("Feature {label} failed: {error}", {
+          label,
+          error: record.error,
+        })}`);
+      },
+    });
+    for (const feature of FEATURE_CATALOG) {
+      registry.register(feature);
+    }
+    const setupResults = await registry.setupAll({ context, services });
+    featureFailures = Array.isArray(registry.failures) ? registry.failures.slice() : [];
+    const featureOk = new Set(setupResults.filter((record) => record.status === 'ok').map((record) => record.id));
+    registerFeatureCommands(context, featureOk);
+  } catch (err) {
+    // The registry isolates per-feature failures; this catch is only for
+    // assembly-level bugs. The extension must never throw out of activate.
+    console.error('dsh-vs-sidebar: feature assembly failed:', err);
+    featureFailures = Array.isArray(registry?.failures) ? registry.failures.slice() : featureFailures;
+  }
+
+  // autoStart at VS Code startup: activate even when the sidebar view is never
+  // opened. connectNow() is null-safe — no WebviewView resolved yet is fine, the
+  // server is still ensured and the view (resolved later) shows it via a fresh
+  // queued ensure. Default autoStart gives this extension host its own child;
+  // reuse is available only when autoStart is explicitly disabled.
+  lastConfig = hostContext.config();
+  if (lastConfig.autoStart) {
+    void scheduleConnect(context);
+  }
+
+  // R16 multi-instance: demand-driven editor-area panels, each with its own
+  // DSH child. Registered outside the feature batches (no
+  // activation-time subscription; panels and their managers are per-instance).
+  vscode.commands.registerCommand("dsh.newInstance", () => {
+    openInstancePanel().catch((error) => {
+      vscode.window.showErrorMessage(loc("New DSH instance failed: {message}", {
+        message: error && error.message ? error.message : String(error),
+      }));
+    });
+  });
+
+}
+
+async function activate(context, dependencies) {
+  await activateWithDependencies(context, dependencies);
+}
+
+async function deactivate() {
+  // R16 (shared-server architecture): panels ride the main child; dispose
+  // their webviews only — the registry teardown stops the one shared process.
+  for (const inst of instancePanels.values()) {
+    inst.panel?.dispose?.();
+  }
+  instancePanels.clear();
+  // On VS Code exit, stop only an owned process — and honor the close policy:
+  // `never` intentionally leaves even an owned process running for explicit
+  // user-managed operation. Other policies stop our child.
+  lifecycle?.stopAccepting?.();
+  runtimeAbort?.abort?.(); // cancel only in-flight provisioning; never touches a ready owned child
+  try {
+    if (!manager) return undefined;
+    manager.cancelPending();
+    if (normalizeClosePolicy(hostContext.config().closePolicy) === CLOSE_POLICIES.NEVER) {
+      await lifecycle.wait();
+      return undefined;
+    }
+
+    // Prevent probe/port-scan work from spawning after shutdown begins. If a
+    // child already exists, stopping it also makes an in-flight health wait
+    // settle promptly instead of delaying deactivation for the full timeout.
+    if (manager.hasOwnedChild()) {
+      await manager.stop();
+    }
+    await lifecycle.wait();
+    if (manager.hasOwnedChild()) {
+      await manager.stop();
+    }
+    return undefined;
+  } finally {
+    // R25: feature teardowns run in reverse setup order; per-teardown
+    // failures are contained inside the registry (dispose never throws).
+    if (registry) {
+      try {
+        await registry.dispose();
+      } catch (err) {
+        console.error('dsh-vs-sidebar: feature registry dispose failed:', err);
+      }
+    }
+    currentView = null;
+    lastSidebarPage = null;
+    currentServer = null;
+    currentExternalUrl = null;
+    currentSessionId = null;
+    currentDshTheme = null;
+    boundCwd = null;
+    stopHeartbeat();
+    outputChannel = null;
+  }
+}
+
+module.exports = { activate, deactivate, activateWithDependencies, isRetryableStartupError, themeFromColorThemeKind, openInstancePanel, focusedComposerWebview, FEATURE_CATALOG, callExportJournal, readMcpSources };
