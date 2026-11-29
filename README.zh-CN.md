@@ -51,6 +51,10 @@
 
 完整键列表见 `package.json`；诊断用命令 **DSH: Diagnose**。
 
+## 🛠 开发
+
+架构、测试、打包与发布流程见 [DEVELOPMENT.md](https://github.com/z451047442-debug/dsh-for-vscode/blob/main/DEVELOPMENT.md)。
+
 ## License
 
 [MIT](LICENSE)

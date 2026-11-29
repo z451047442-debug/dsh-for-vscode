@@ -51,6 +51,10 @@ If startup fails, DSH stays paused while you switch editors or reopen the sideba
 
 Full key list in `package.json`; run **DSH: Diagnose** for a health summary.
 
+## 🛠 Development
+
+See [DEVELOPMENT.md](https://github.com/z451047442-debug/dsh-for-vscode/blob/main/DEVELOPMENT.md) for architecture, testing, packaging and release workflows.
+
 ## License
 
 [MIT](LICENSE)
