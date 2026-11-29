@@ -18,10 +18,9 @@
 
 ## 📦 安装
 
-本项目通过 **GitHub Releases** 分发，无需 Marketplace 账号或应用商店。
+本项目通过 **GitHub Releases** 分发，无需 Marketplace 账号。两种方式任选其一。
 
-1. 从 [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest) 下载最新 VSIX：`dsh-vs-sidebar.vsix` 为稳定别名，`dsh-vs-sidebar-<版本>.vsix` 为带版本号的构建。
-2. 安装后重载窗口。
+### 方法一 — 从远程仓库直接安装
 
 **Windows（PowerShell）**
 
@@ -41,7 +40,25 @@ curl -fL -o /tmp/dsh-vs-sidebar.vsix https://github.com/z451047442-debug/dsh-for
 gh release download --repo z451047442-debug/dsh-for-vscode --pattern 'dsh-vs-sidebar.vsix' --dir /tmp && code --install-extension /tmp/dsh-vs-sidebar.vsix
 ```
 
-`code` 命令不在 PATH 中？下载后使用扩展视图 → `⋯` → **Install from VSIX...** 手动安装。
+随后重载窗口（命令面板 → **Developer: Reload Window**）。
+`dsh-vs-sidebar.vsix` 为稳定别名；`dsh-vs-sidebar-<版本>.vsix` 为带版本号的构建。
+
+### 方法二 — 下载 VSIX 后手动安装
+
+1. 打开 [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest)，下载 `dsh-vs-sidebar.vsix`（稳定别名）或 `dsh-vs-sidebar-<版本>.vsix`。
+2. 在 VS Code 中打开扩展视图（`Ctrl+Shift+X`）→ 点击 `⋯`（**Views and More Actions**）→ **Install from VSIX...** → 选择下载的文件。
+3. 重载窗口。命令行方式：`code --install-extension <vsix 路径>`。
+
+### 自行生成 VSIX
+
+在 VS Code 中打开仓库根目录，使用集成终端：
+
+```bash
+npm install
+npm run package
+```
+
+产物为仓库根目录下的 `dsh-vs-sidebar-<版本>.vsix`。也可以按 `Ctrl+Shift+B` 运行 **Package VSIX** 构建任务。完整构建与发布步骤见 [DEVELOPMENT.md](https://github.com/z451047442-debug/dsh-for-vscode/blob/main/DEVELOPMENT.md)。
 
 启用 `dsh.autoStart` 后，扩展会在 VS Code 启动时检测 DSH。首次安装会将 Node.js 和官方 `@deepseek-ai/dsh` 下载到 VS Code 扩展存储目录，随后启动 `dsh web`。下载失败时可以在侧边栏重试。自动安装的版本可以通过 `dsh.runtime.version` 指定，填写确切的 npm 版本号。
 

@@ -179,14 +179,36 @@ npm install          # 仅 devDependencies：@types/vscode、@vscode/test-electr
 
 ## 7. 构建与打包 / Build & Packaging
 
+### 7.1 在 VS Code 中生成 VSIX
+
+前置：仓库根目录已执行 `npm install`（安装 devDependency `@vscode/vsce`）。
+
+方式 A —— VS Code 构建任务（推荐）：
+
+1. 用 VS Code 打开仓库根目录。
+2. 按 `Ctrl+Shift+B`（Terminal → Run Build Task），选择 **Package VSIX**。
+3. 集成终端显示 `DONE Packaged: …dsh-vs-sidebar-<version>.vsix`，产物位于仓库根目录。
+
+方式 B —— 集成终端：
+
+1. 按 `` Ctrl+` `` 打开集成终端。
+2. 执行 `npm run package`（等价于 `npx vsce package --no-dependencies`）。
+
+安装刚生成的 VSIX（可选）：
+
 ```bash
-npx vsce package --no-dependencies
+code --install-extension dsh-vs-sidebar-<version>.vsix
 ```
+
+或使用扩展视图 → `⋯` → **Install from VSIX...**。验证包内容：`npm run test:package`。
+
+### 7.2 产物与包内容
 
 产物：`dsh-vs-sidebar-<version>.vsix`（1.0.0 约 1.5 MB）。`--no-dependencies` 是因为**没有运行时 npm 依赖**。
 
 - `.vscodeignore` 排除测试、脚本、开发文档、仓库元数据、`.vscode-test` 等；包内保留 `src/`、`runtime-integration/`、`media/`、`l10n/`、README、CHANGELOG、LICENSE、`package*.json`。
 - 包内容以 `npm run test:package` 为准（1.0.0 基线：92 个文件）。
+- 用户安装方式见 README 的 Install 章节：方法一（从远程仓库一行命令安装）与方法二（下载 VSIX 后手动安装）。
 
 ## 8. 发布流程 / Release workflow
 
@@ -202,7 +224,7 @@ npx vsce package --no-dependencies
 6. 推送：`git push && git push origin vX.Y.Z`。
 7. 构建并发布 GitHub Release（附 VSIX，并上传稳定别名，供 `releases/latest/download/dsh-vs-sidebar.vsix` 使用）：
    ```bash
-   npx vsce package --no-dependencies
+   npm run package
    cp dsh-vs-sidebar-X.Y.Z.vsix dsh-vs-sidebar.vsix
    gh release create vX.Y.Z dsh-vs-sidebar-X.Y.Z.vsix dsh-vs-sidebar.vsix \
      --title "dsh-for-vscode X.Y.Z" --notes "发行说明…"

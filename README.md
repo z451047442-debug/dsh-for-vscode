@@ -18,10 +18,9 @@ Embeds the full DSH web UI in the VS Code auxiliary sidebar: every window automa
 
 ## 📦 Install
 
-This project is distributed through **GitHub Releases** — no Marketplace account or VSIX store is involved.
+This project is distributed through **GitHub Releases** — no Marketplace account is needed. Pick either method.
 
-1. Download the latest VSIX from [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest). `dsh-vs-sidebar.vsix` is the stable alias; `dsh-vs-sidebar-<version>.vsix` is the versioned build.
-2. Install it and reload the window.
+### Method 1 — Install from the remote repository
 
 **Windows (PowerShell)**
 
@@ -41,7 +40,25 @@ curl -fL -o /tmp/dsh-vs-sidebar.vsix https://github.com/z451047442-debug/dsh-for
 gh release download --repo z451047442-debug/dsh-for-vscode --pattern 'dsh-vs-sidebar.vsix' --dir /tmp && code --install-extension /tmp/dsh-vs-sidebar.vsix
 ```
 
-No `code` CLI on PATH? Use the Extensions view → `⋯` → **Install from VSIX...** after downloading the file.
+Then reload the window (Command Palette → **Developer: Reload Window**).
+`dsh-vs-sidebar.vsix` is the stable alias; `dsh-vs-sidebar-<version>.vsix` is the versioned build.
+
+### Method 2 — Download the VSIX and install it manually
+
+1. Open [Releases](https://github.com/z451047442-debug/dsh-for-vscode/releases/latest) and download `dsh-vs-sidebar.vsix` (stable alias) or `dsh-vs-sidebar-<version>.vsix`.
+2. In VS Code open the Extensions view (`Ctrl+Shift+X`) → click `⋯` (**Views and More Actions**) → **Install from VSIX...** → select the downloaded file.
+3. Reload the window. CLI alternative: `code --install-extension <path-to-vsix>`.
+
+### Build the VSIX yourself
+
+From the repository root in VS Code's integrated terminal:
+
+```bash
+npm install
+npm run package
+```
+
+This writes `dsh-vs-sidebar-<version>.vsix` to the repository root. In VS Code you can also press `Ctrl+Shift+B` and run the **Package VSIX** build task. Full build and release steps: [DEVELOPMENT.md](https://github.com/z451047442-debug/dsh-for-vscode/blob/main/DEVELOPMENT.md).
 
 With `dsh.autoStart` enabled, the extension checks for DSH when VS Code starts. On a first install it downloads Node.js and the official `@deepseek-ai/dsh` package into VS Code’s extension storage, then starts `dsh web`. A failed download can be retried from the sidebar. Set `dsh.runtime.version` to an exact npm version to pin the automatic installation.
 
